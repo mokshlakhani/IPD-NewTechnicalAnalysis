@@ -1,0 +1,43 @@
+{
+  "generated_at": "2026-12-12 01:35:01",
+  "embargo_days": 5,
+  "holdout_cutoff": "2026-01-01",
+  "folds": {
+    "pre2023": {
+      "cutoff": "2023-01-01 00:00:00",
+      "base3_train_n": 35,
+      "base3_max_entry": "2022-12-23 14:00:00",
+      "base3_max_exit": "2022-12-23 15:00:00",
+      "rmz_train_n": 34,
+      "rmz_max_entry": "2022-12-23 00:00:00",
+      "rmz_max_exit": "2022-12-23 15:00:00"
+    },
+    "pre2024": {
+      "cutoff": "2024-01-01 00:00:00",
+      "base3_train_n": 56,
+      "base3_max_entry": "2023-12-21 14:45:00",
+      "base3_max_exit": "2023-12-22 13:45:00",
+      "rmz_train_n": 63,
+      "rmz_max_entry": "2023-12-20 00:00:00",
+      "rmz_max_exit": "2023-12-21 09:15:00"
+    },
+    "pre2025": {
+      "cutoff": "2025-01-01 00:00:00",
+      "base3_train_n": 88,
+      "base3_max_entry": "2024-12-13 10:15:00",
+      "base3_max_exit": "2024-12-13 11:30:00",
+      "rmz_train_n": 93,
+      "rmz_max_entry": "2024-11-14 00:00:00",
+      "rmz_max_exit": "2024-11-19 11:15:00"
+    },
+    "pre2026": {
+      "cutoff": "2026-01-01 00:00:00",
+      "base3_train_n": 107,
+      "base3_max_entry": "2025-11-25 09:30:00",
+      "base3_max_exit": "2025-11-25 10:00:00",
+      "rmz_train_n": 105,
+      "rmz_max_entry": "2025-12-02 00:00:00",
+      "rmz_max_exit": "2025-12-08 10:00:00"
+    }
+  }
+}

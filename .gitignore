@@ -1,0 +1,35 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+.kite_token
+*token*
+
+# Large local market data caches (reproducible via dz-engine/scripts/fetch_external_data.py)
+dz-engine/data/cache/
+dz-engine/data/raw/
+dz-engine/results/tmp/
+dz-engine/562885610-GTF-notes.pdf
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Node & Frontend build outputs
+node_modules/
+old-webapp/frontend/dist/
+old-webapp/frontend/dist-ssr/
+*.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

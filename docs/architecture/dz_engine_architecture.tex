@@ -1,0 +1,130 @@
+\documentclass[border=14pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage[scaled]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{tikz}
+\usetikzlibrary{positioning,fit,arrows.meta,backgrounds,calc}
+
+\definecolor{ink}{HTML}{1F2933}
+\definecolor{muted}{HTML}{52606D}
+\definecolor{cData}{HTML}{2563EB}
+\definecolor{cEng}{HTML}{0F766E}
+\definecolor{cStrat}{HTML}{7C3AED}
+\definecolor{cML}{HTML}{C2410C}
+\definecolor{cOut}{HTML}{4B5563}
+\definecolor{cWeb}{HTML}{BE185D}
+
+\tikzset{
+  box/.style={draw=#1!80!black, fill=#1!8, rounded corners=3pt, line width=0.7pt,
+              text width=5.15cm, align=flush left, inner sep=5pt, font=\small\color{ink}},
+  lane/.style={draw=#1!45, fill=#1!3, rounded corners=8pt, line width=0.9pt, inner sep=9pt},
+  lanetitle/.style={font=\bfseries\large\color{#1!85!black}, anchor=south},
+  flow/.style={-{Latex[length=2.6mm]}, line width=1pt, draw=muted},
+  thin/.style={-{Latex[length=2mm]}, line width=0.6pt, draw=muted!70, dashed},
+}
+\newcommand{\fn}[1]{{\footnotesize\ttfamily\color{muted}#1}}
+
+\begin{document}
+\begin{tikzpicture}[node distance=4mm and 14mm]
+
+% ---------------- Column 1: Data ----------------
+\node[box=cData] (uni) {\textbf{NSE-500 universe}\\ 503 stocks + sector map\\ \fn{data/universe\_live.json}};
+\node[box=cData, below=of uni] (pq) {\textbf{Parquet OHLCV cache}\\ 15m / 60m / 1d bars, 2018--2026\\ resampled to 2h, weekly, monthly\\ \fn{data.py}};
+\node[box=cData, below=of pq] (kite) {\textbf{Kite cache}\\ 20 NIFTY sector indices\\ 1-minute bars (exit tie-breaks)};
+\node[box=cData, below=of kite] (yf) {\textbf{Yahoo Finance cache}\\ 10y daily OHLCV + volume\\ India VIX, USD/INR, Brent,\\ S\&P 500, US VIX, Bank NIFTY\\ \fn{external\_data.py}};
+
+% ---------------- Column 2: Engine ----------------
+\node[box=cEng, right=of uni] (zones) {\textbf{Zone detector} (Numba JIT)\\ impulse / base candles, ATR,\\ Osler round-number cushion\\ \fn{zones.py, fast\_kernels.py}};
+\node[box=cEng, below=of zones] (vol) {\textbf{Volatility \& liquidity}\\ Yang--Zhang, Garman--Klass, VR(4),\\ Corwin--Schultz spread, Amihud,\\ RVOL, volume conviction\\ \fn{volatility.py, microstructure.py,}\\ \fn{volume\_micro.py}};
+\node[box=cEng, below=of vol] (fac) {\textbf{Behavioural factors}\\ residual momentum, 52-week anchor,\\ frog-in-the-pan, BNS jump ratio\\ \fn{factors.py}};
+\node[box=cEng, below=of fac] (reg) {\textbf{Market regime}\\ NSE-500 breadth, Barroso vol,\\ crash flag, India VIX VRP,\\ macro stress score\\ \fn{breadth.py, macro\_regime.py}};
+
+% ---------------- Column 3: Strategy ----------------
+\node[box=cStrat, right=of zones] (match) {\textbf{MTF matching \& trend}\\ HTF/LTF overlap $\geq$ 30\%,\\ zone-break trend state,\\ strict bar-close visibility\\ \fn{matching.py}};
+\node[box=cStrat, below=of match] (orch) {\textbf{Dual-sleeve backtester}\\ \textbf{Base3}: DIT15, WIT, MIT\\ \textbf{RMZ}: daily momentum leaders\\ entry/stop/target, cost-in-R gates,\\ adaptive reward:risk\\ \fn{backtest.py, strategies\_v2.py}};
+\node[box=cStrat, below=of orch] (exits) {\textbf{Exit simulator}\\ 15m replay, 1m tie-break, gap\\ slippage, breakeven, scale-out\\ \fn{exits.py}};
+
+% ---------------- Column 4: ML & Risk ----------------
+\node[box=cML, right=of match] (rm) {\textbf{Risk multipliers}\\ Iter 4 vol + breadth throttle\\ Iter 6 volume tilt, Iter 8 macro tilt\\ \fn{portfolio.py, meta\_model\_v2.py}};
+\node[box=cML, below=of rm] (m5) {\textbf{Base3 meta-model} (Iter 5)\\ 24 features, uniqueness weights,\\ 70\% L2 logistic + 30\% ExtraTrees,\\ Empirical-Bayes priors, Kelly size\\ \fn{meta\_model.py}};
+\node[box=cML, below=of m5] (m9) {\textbf{RMZ Venn--Abers} (Iter 9)\\ 10-feature L2 logistic,\\ calibrated $[p_0,p_1]$ band,\\ uncertainty-penalised Kelly\\ \fn{meta\_model\_v2.py}};
+\node[box=cML, below=of m9] (gz) {\textbf{Portfolio engine} (Iter 10)\\ Grossman--Zhou 10\% DD control,\\ 0.40\% equity risk, 1$\times$ cash,\\ max 2 per sector; Sharpe, DSR\\ \fn{portfolio\_v2.py, stats.py}};
+
+% ---------------- Column 5: Outputs ----------------
+\node[box=cOut, right=of rm, yshift=-12mm] (frz) {\textbf{Frozen models}\\ yearly expanding fits\\ iter5 / iter10, pre-2023\,..\,2026\\ \fn{models/frozen\_engine\_v2/}};
+\node[box=cOut, below=10mm of frz] (res) {\textbf{Research results}\\ 12 trade ledgers (CSV),\\ dashboard JSON, report,\\ independent audit\\ \fn{results/iterations\_v3/}};
+
+% ---------------- Column 6: Web ----------------
+\node[box=cWeb, right=of frz, yshift=12mm] (app) {\textbf{Flask server} :5055\\ POST /api/scan (live 503-stock scan)\\ POST /api/simulate (portfolio replay)\\ \fn{webapp/app.py}};
+\node[box=cWeb, below=of app] (api) {\textbf{REST blueprint}\\ /api/health, research, macro,\\ symbols, candles, trades;\\ 10 nearest-trade explanations\\ \fn{webapp/api\_v2.py}};
+\node[box=cWeb, below=10mm of api] (ui) {\textbf{React 19 frontend}\\ \textbf{/} Landing overview\\ \textbf{/desk} charts, live setups,\\ \quad ML insights, trade calculator\\ \textbf{/research} equity curves,\\ \quad simulator, audit panel\\ \fn{old-webapp/frontend/}};
+
+% ---------------- Lanes ----------------
+\begin{scope}[on background layer]
+  \node[lane=cData, fit=(uni)(pq)(kite)(yf)] (L1) {};
+  \node[lane=cEng, fit=(zones)(vol)(fac)(reg)] (L2) {};
+  \node[lane=cStrat, fit=(match)(orch)(exits)] (L3) {};
+  \node[lane=cML, fit=(rm)(m5)(m9)(gz)] (L4) {};
+  \node[lane=cOut, fit=(frz)(res)] (L5) {};
+  \node[lane=cWeb, fit=(app)(api)(ui)] (L6) {};
+\end{scope}
+\node[lanetitle=cData] at (L1.north) {1\;\;Market data};
+\node[lanetitle=cEng] at (L2.north) {2\;\;Signal engine};
+\node[lanetitle=cStrat] at (L3.north) {3\;\;Strategy};
+\node[lanetitle=cML] at (L4.north) {4\;\;ML \& risk};
+\node[lanetitle=cOut] at (L5.north) {5\;\;Artifacts};
+\node[lanetitle=cWeb] at (L6.north) {6\;\;Web app};
+
+% ---------------- Flows ----------------
+\draw[flow] (pq.east) -- (zones.west);
+\draw[flow] (pq.east) -- (vol.west);
+\draw[flow] (yf.east) -- (fac.west);
+\draw[flow] (yf.east) -- (reg.west);
+\draw[flow] (kite.east) -- (reg.west);
+\draw[flow] (uni.east) -- (zones.west);
+
+\draw[flow] (zones.east) -- (match.west);
+\draw[flow] (vol.east) -- (orch.west);
+\draw[flow] (fac.east) -- (orch.west);
+\draw[flow] (reg.east) -- (orch.west);
+\draw[flow] (match) -- (orch);
+\draw[flow] ([xshift=-6mm]orch.south) -- ([xshift=-6mm]exits.north);
+\draw[flow] ([xshift=6mm]exits.north) -- ([xshift=6mm]orch.south);
+
+\draw[flow] (orch.east) -- (rm.west);
+\draw[flow] (rm) -- (m5);
+\draw[flow] (m5) -- (m9);
+\draw[flow] (m9) -- (gz);
+
+\draw[flow] (m5.east) -- (frz.west);
+\draw[flow] (m9.east) -- (frz.west);
+\draw[flow] (gz.east) -- (res.west);
+
+\draw[flow] (frz.east) -- (app.west);
+\draw[flow] (res.east) -- (api.west);
+\draw[flow] (res.east) -- (app.west);
+\draw[flow] (app) -- (api);
+\draw[flow] (api) -- (ui);
+\draw[thin] (L1.south) |- ([yshift=-9mm]L4.south) -| node[pos=0.25, below, font=\scriptsize\color{muted}] {live bars for scanning and candle charts} (L6.south);
+
+% ---------------- Causality firewall banner ----------------
+\coordinate (fwA) at ($(L1.south west)+(0,-20mm)$);
+\coordinate (fwB) at ($(L6.south east)+(0,-20mm)$);
+\path let \p1=(fwA), \p2=(fwB), \p3=(L4.south), \p4=(L6.south) in
+  coordinate (fwTop) at (\x1, {min(\y3,\y4)-15mm});
+\node[draw=ink!60, fill=ink!4, rounded corners=6pt, line width=0.8pt, inner sep=0pt,
+      fit={(L1.west |- fwTop) ($(L6.east |- fwTop)+(0,-12mm)$)}] (fw) {};
+\node[align=center, font=\small\color{ink}] at (fw.center)
+  {\textbf{Causality firewall}\quad
+   every feature lagged to the prior close (T$-$1) \;$\cdot$\;
+   purged \& 5-day embargoed walk-forward CV (2023--2025) \;$\cdot$\;
+   models frozen before the 2026 holdout \;$\cdot$\;
+   live Q4-2026 window scored once \;$\cdot$\;
+   0.20\% round-trip cost on every trade};
+
+% ---------------- Title ----------------
+\node[font=\bfseries\LARGE\color{ink}, anchor=south west] at ([yshift=19mm]L1.north west) {DZ-Engine architecture};
+\node[font=\normalsize\color{muted}, anchor=south west] at ([yshift=12mm]L1.north west) {Supply \& demand zone engine for 503 NSE stocks: data $\rightarrow$ signals $\rightarrow$ strategy $\rightarrow$ ML \& risk $\rightarrow$ web app};
+
+\end{tikzpicture}
+\end{document}

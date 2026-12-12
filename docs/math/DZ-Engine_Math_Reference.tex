@@ -1,0 +1,362 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=1.4em}
+\titleformat{\section}{\large\bfseries\color{blue!40!black}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{1.2ex}{0.6ex}
+\titlespacing*{\subsection}{0pt}{1ex}{0.4ex}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45ex}
+
+\newcommand{\clip}{\operatorname{clip}}
+\newcommand{\sgn}{\operatorname{sgn}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\med}{\operatorname{med}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\src}[1]{{\color{gray}\small[\texttt{#1}]}}
+
+\title{\textbf{DZ-Engine: Mathematical Reference}\\[0.3ex]\large Every formula used to detect zones, filter, size, exit, and evaluate trades}
+\author{IPD-3rdyear workspace \,(\code{dz-engine/})}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+\begin{center}\small
+Each block names the source file it comes from. All constants are the production values in \code{config.py} unless noted.
+\end{center}
+\tableofcontents
+\vspace{0.5em}\hrule
+
+%=====================================================================
+\section{Notation and conventions}
+\begin{itemize}
+  \item Bar $t$ has open, high, low, close $O_t,H_t,L_t,C_t$ and volume $V_t$. Body $B_t=|C_t-O_t|$, range $\rho_t=H_t-L_t$.
+  \item Trade direction $s=+1$ for \emph{demand} (long) and $s=-1$ for \emph{supply} (short). A ``directional'' feature is $x^{\text{dir}} = s\,x$.
+  \item $\clip(x,a,b)=\min(\max(x,a),b)$. Rolling statistics over the last $w$ bars are written $\overline{x}^{(w)}_t$, $\sigma^{(w)}_t$, $\med^{(w)}_t$.
+  \item \textbf{Causality (T$-1$ lag).} Every daily indicator used at entry day $d$ is read at index $\text{pos}=\text{searchsorted}(d,\text{left})-1$, i.e.\ the last close \emph{strictly before} $d$.
+  \item \textbf{R-multiple.} With entry $E$ and stop $S$, one unit of risk is $R \equiv |E-S|$ per share. All trade results are quoted in $R$.
+\end{itemize}
+
+%=====================================================================
+\section{Volatility and range estimators}
+\subsection{True range and Wilder ATR \src{fast\_kernels.py}}
+\[
+\mathrm{TR}_t=\max\bigl(H_t-L_t,\;|H_t-C_{t-1}|,\;|L_t-C_{t-1}|\bigr),\qquad
+\]
+\[
+\mathrm{ATR}_p=\tfrac1p\sum_{i=1}^{p}\mathrm{TR}_i,\qquad
+\mathrm{ATR}_t=\frac{(p-1)\,\mathrm{ATR}_{t-1}+\mathrm{TR}_t}{p},\quad p=14 .
+\]
+
+\subsection{Yang--Zhang volatility \src{volatility.py}}
+With $o_t=\ln(O_t/C_{t-1})$ (overnight), $c_t=\ln(C_t/O_t)$ (intraday), $u_t=\ln(H_t/O_t)$, $d_t=\ln(L_t/O_t)$:
+\[
+\mathrm{RS}_t=\max\!\bigl(0,\;u_t(u_t-c_t)+d_t(d_t-c_t)\bigr)\quad\text{(Rogers--Satchell)},\qquad
+k=\frac{0.34}{1.34+\frac{w+1}{w-1}},
+\]
+\[
+\sigma^2_{\mathrm{YZ},t}=\max\!\Bigl(0,\;\Var^{(w)}(o)+k\,\Var^{(w)}(c)+(1-k)\,\overline{\mathrm{RS}}^{(w)}\Bigr),\qquad
+\sigma^{\text{ann}}_{\mathrm{YZ}}=\sigma_{\mathrm{YZ}}\sqrt{252}.
+\]
+Variances use $\text{ddof}=1$; $w=14$ for zones, $w=20$ for index regimes.
+
+\subsection{Garman--Klass and base compression \src{microstructure.py}}
+\[
+\sigma_{\mathrm{GK},t}=\sqrt{\max\!\Bigl(0,\;\tfrac12\ln^2\!\tfrac{H_t}{L_t}-(2\ln2-1)\ln^2\!\tfrac{C_t}{O_t}\Bigr)},\qquad
+\text{gk\_compression}=\frac{\operatorname{mean}_{t\in\text{base}}\sigma_{\mathrm{GK},t}}{\operatorname{mean}_{t\in[\ell-14,\ell)}\sigma_{\mathrm{GK},t}},
+\]
+where $\ell$ is the first leg-out bar (returns $1$ if the denominator is $\le10^{-8}$).
+
+\subsection{Pre-breakout coil and impulse scores \src{volatility.py}}
+Using volatility \emph{before} the breakout, $\sigma_{\text{pre}}=\sigma_{\mathrm{YZ},\ell-1}$, with leg $[\ell,e]$ of length $n_\ell=e-\ell+1$:
+\[
+\text{yz\_coil\_ratio}=\frac{\sqrt{\operatorname{mean}_{t\in\text{base}}\mathrm{RS}_t}}{\sigma_{\text{pre}}},\qquad
+\text{yz\_impulse\_z}=\frac{\bigl|\ln(C_e/O_\ell)\bigr|}{\sigma_{\text{pre}}\sqrt{n_\ell}} .
+\]
+
+%=====================================================================
+\section{Supply \& demand zone detection \src{zones.py, fast\_kernels.py}}
+\subsection{Candle classification}
+Let $A_t=\mathrm{ATR}_t$ and the close position $\pi_t=(C_t-L_t)/\rho_t$ for demand, $(H_t-C_t)/\rho_t$ for supply.
+\[
+\text{Impulse}_t \iff \text{same direction}\;\wedge\; B_t\ge 1.3\,A_t \;\wedge\; \pi_t\ge 0.75 .
+\]
+\[
+\text{Base}^{\text{V2}}_t \iff \neg\text{Impulse}^{\pm}_t \;\wedge\; \rho_t\le 2.5\,A_t \;\wedge\; \bigl[(\rho_t-B_t)>0.5\,B_t \;\vee\; B_t\le 0.5\,A_t\bigr]
+\]
+(legacy base: $B_t\le 0.5A_t$). A \emph{leg} is a run of consecutive impulse bars, extended backwards over same-direction non-base bars, capped at \code{max\_leg\_candles} (2 on LTF, 3 otherwise).
+
+\subsection{Base, lines, and stop cushion}
+The base is the contiguous run of base candles immediately before the leg; it is rejected if its length exceeds the cap (5). Lines are built from the nearest \code{line\_candles} (3 on LTF) while each added candle grows the base range by at most $0.4\,A_{\text{ref}}$ (HTF). With reference ATR $A_{\text{ref}}=A_{\ell-1}$ (pre-breakout) and buffer $\beta$ ($0.1$; DIT15 LTF $0.2$; RMZ $0.15$):
+\[
+\text{Demand: } P=\max_{\text{base}}H,\quad D=\min_{\text{base}}L-\beta A_{\text{ref}};\qquad
+\text{Supply: } P=\min_{\text{base}}L,\quad D=\max_{\text{base}}H+\beta A_{\text{ref}} .
+\]
+These wick-to-wick lines apply when the leg-out is strong; otherwise $P$ uses body extremes $\max(O,C)$ / $\min(O,C)$. Strong leg-out: $e>\ell$ or $|O_\ell-C_{\ell-1}|>g\,A_{\text{ref}}$.
+
+\textbf{Osler round-number cushion.} Grid step $\Delta(p)=100,50,10,5$ for $p\ge2500,\ge500,\ge100,<100$. For demand, $\lambda=\lfloor D/\Delta\rfloor\Delta$ and $\delta=(D-\lambda)/A_{\text{ref}}$ (supply uses $\lceil\cdot\rceil$). If $\delta\le0.15$ and $\delta+0.04\le0.25$:
+\[
+D' = D - s\,(\delta+0.04)\,A_{\text{ref}} .
+\]
+
+\subsection{Validity tests}
+\begin{align*}
+&\text{Leg range } \rho_{\text{leg}}=H_e-L_\ell \;(\text{demand}),\; H_\ell-L_e\;(\text{supply}) > 0;\\
+&\frac{\rho_{\text{base}}}{\rho_{\text{leg}}}\le \kappa\quad(\kappa_{\text{LTF}}=0.6,\ \kappa_{\text{HTF}}=1.25,\ \kappa_{\text{WIT/DIT15 HTF}}=0.6);\\
+&\text{clean departure: } L_k\ge D-\tau A\ \forall k\in[\ell,e]\ (\text{demand});\qquad |P-D|\ge 0.5\,A;\\
+&\text{HTF: } C_e>\max_{\text{base}}H\ (\text{demand});\qquad \text{LTF: } C_e>H_{\text{leg-in}};\\
+&\text{(optional) base drift: } s\,\tfrac{C_{b_e}-C_{b_s}}{A}<0.9 .
+\end{align*}
+\textbf{Strength} $=2$ if the leg gaps out of the base or has $\ge2$ impulse bars, $1$ if exactly one, else $0$. \textbf{Freshness:} the zone is fresh until the first later bar with $L_k\le P$ (demand) / $H_k\ge P$ (supply); that bar is the \emph{entry test}.
+
+\subsection{Multi-timeframe matching \src{matching.py}}
+Combos: DIT15 (daily HTF $\to$ 15m LTF, 2h trend), WIT (weekly $\to$ 2h, daily trend), MIT (monthly $\to$ daily, weekly trend), RMZ (daily only, weekly trend). An LTF zone pairs with an HTF zone if
+\[
+\text{overlap\_frac}=\frac{\min(P_H,P_L)-\max(D_H,D_L)}{|P_L-D_L|}\ \ge 0.30 ,
+\]
+taking the most recently formed candidate (overlap as tie-break).
+
+%=====================================================================
+\section{Trend and market regime}
+\subsection{Zone-break trend state machine \src{matching.py}}
+A trend zone ``breaks'' when a later close crosses its distal line: a broken supply emits \emph{up}, a broken demand emits \emph{down}. Starting from \emph{sideways}, two consecutive same-direction breaks switch the state to that direction; an opposite break from a trending state returns to \emph{sideways}. If $C_t\ge\max_{i\le t}C_i$ the state is forced to \emph{up} (all-time-high override). A trend bar becomes visible only at its close (daily: 15:30 IST; 2h: $\min(T+2\text{h},\,15{:}30)$).
+
+\subsection{Variance ratio and efficiency \src{volatility.py}}
+\[
+\mathrm{VR}(q)=\frac{\Var^{(32)}\!\bigl(\ln C_t-\ln C_{t-q}\bigr)}{q\,\Var^{(32)}\!\bigl(\ln C_t-\ln C_{t-1}\bigr)},\ q=4;\qquad
+\mathrm{ER}_{14}=\frac{|C_t-C_{t-14}|}{\sum_{i=t-13}^{t}|C_i-C_{i-1}|}.
+\]
+$\mathrm{VR}>1$ means trending, $\mathrm{VR}<1$ mean-reverting.
+
+\subsection{Index regime table and TSMOM \src{volatility.py}}
+With $r^{(h)}_t=C_t/C_{t-h}-1$ and $\sigma^{(w)}$ the annualised std of daily log returns:
+\[
+z_{h}=\clip\!\Bigl(\frac{r^{(h)}\cdot 252/h}{\sigma^{(w_h)}},-2.5,2.5\Bigr),\quad (h,w_h)\in\{(21,20),(63,63)\};\qquad
+\text{TSMOM}=\tfrac12 z_{63}+\tfrac12 z_{21}.
+\]
+Also $\text{yz\_vol\_ratio}=\sigma^{\text{ann}}_{\mathrm{YZ},20}/\med^{(120)}(\sigma^{\text{ann}}_{\mathrm{YZ},20})$ and $\text{above200}=\mathbb{1}[C_t>\overline{C}^{(200)}_t]$. Sector relative strength: $\text{sec\_rel}_{63}=r^{(63)}_{\text{sector}}-r^{(63)}_{\text{NIFTY}}$.
+
+\subsection{Breadth, Barroso volatility, crash flag \src{breadth.py}}
+Over the NSE-500 universe (split jumps $>35\%$ zeroed):
+\begin{align*}
+\text{breadth}_{50}&=\tfrac{1}{N}\textstyle\sum_i \mathbb{1}[P_{i,t}>\overline{P}^{(50)}_{i,t}],\\
+\text{breadth}_{20\text{HL}}&=\%\{\text{at 20d high}\}-\%\{\text{at 20d low}\},\qquad
+\text{disp}_{20}=\operatorname{std}_i\bigl(r^{(20)}_{i,t}\bigr),\\
+\sigma^{B}_{126}&=\sigma^{(126)}(\ln \tfrac{C_t}{C_{t-1}})\sqrt{252},\qquad
+\text{barroso\_ratio}=\sigma^{B}_{126}\big/\operatorname{median}_{\text{expanding}}(\sigma^{B}_{126}),\\
+\text{DD}_{252}&=\frac{C_t}{\max^{(252)}C}-1,\qquad
+\text{dm\_crash}=\mathbb{1}\bigl[\text{DD}_{252}<-0.10\;\wedge\;\text{yz\_vol\_ratio}>1.20\bigr],\\
+\text{ex}_{63,i}&=r^{(63)}_i-r^{(63)}_{\text{NIFTY}}\ \ (\text{Jegadeesh--Titman RS}),\\
+\text{dir\_breadth}_{50}&=\text{breadth}_{50}\ (\text{demand}),\ 1-\text{breadth}_{50}\ (\text{supply}).
+\end{align*}
+
+\subsection{India VIX variance risk premium and macro stress \src{macro\_regime.py}}
+With $IV=\text{IndiaVIX}/100$ and $RV=\sigma^{\text{ann}}_{\mathrm{YZ},20}(\text{NIFTY})$, and rolling z-score
+\[Z(x)=\clip\bigl((x-\overline{x}^{(252)})/\sigma^{(252)}(x),\,-3.5,\,3.5\bigr):\]
+\[
+\mathrm{VRP}=IV^2-RV^2,\qquad \tfrac{IV}{RV}\in[0.4,3],\qquad \text{vrp\_z}=Z(\mathrm{VRP}),\qquad
+\text{vix\_term}=\clip\!\Bigl(\frac{IV}{\med^{(126)}IV},0.5,3\Bigr).
+\]
+\[
+\text{macro\_stress}=\clip\bigl(0.35\,Z(\text{vix\_term})+0.25\,Z(r^{(21)}_{\text{USDINR}})+0.20\,Z(\ln\tfrac{\text{Brent}_t}{\text{Brent}_{t-21}})+0.20\,Z(\tfrac{\text{USVIX}}{\med^{(126)}\text{USVIX}}),\,-3,\,3.5\bigr).
+\]
+Diagnostics also stored: S\&P 500 TSMOM $\clip(r^{(21)}\cdot\frac{252}{21}/\sigma_{21},-2.5,2.5)$ and Bank-NIFTY relative return $\clip(r^{(21)}_{\text{Bank}}-r^{(21)}_{\text{NIFTY}},\pm0.25)$.
+
+%=====================================================================
+\section{Liquidity, volume and behavioural factors}
+\subsection{Corwin--Schultz spread \src{microstructure.py}}
+After shifting day-$t$ high/low by any overnight gap versus $C_{t-1}$:
+\[
+\beta=\ln^2\tfrac{H_{t-1}}{L_{t-1}}+\ln^2\tfrac{H_t}{L_t},\quad
+\gamma=\ln^2\frac{\max(H_{t-1},H_t)}{\min(L_{t-1},L_t)},\quad
+\alpha=\frac{\sqrt{2\beta}-\sqrt\beta}{3-2\sqrt2}-\sqrt{\frac{\gamma}{3-2\sqrt2}},
+\]
+\[
+S_t=\max\!\Bigl(0,\;\frac{2(e^{\alpha}-1)}{1+e^{\alpha}}\Bigr)\ (\alpha\le1),\qquad \text{cs\_spread}_{20}=\overline{S}^{(20)}_t .
+\]
+
+\subsection{Amihud illiquidity and relative volume \src{volume\_micro.py}}
+\[
+\text{amihud}_{20}=\log_{10}\!\Bigl(1+10^{9}\,\overline{\Bigl(\tfrac{|r_t|}{C_tV_t}\Bigr)}^{(20)}\Bigr),\qquad
+\text{RVOL}_t=\clip\!\Bigl(\frac{V_t}{\med^{(20)}_{t-1}V},0.1,10\Bigr).
+\]
+\textbf{Zone volume conviction} (using only days before entry): $b=\med_{\text{base days}}\text{RVOL}$, $\ell=\max_{\text{leg days}}\text{RVOL}$,
+\[
+\text{vol\_conviction}=\clip\Bigl(\ln\frac{\max(0.25,\ell)}{\max(0.25,b)},-2.5,3\Bigr).
+\]
+
+\subsection{Residual momentum \src{factors.py}}
+Returns are split-cleaned ($|r|>0.32\Rightarrow0$). With NIFTY returns $r_m$ and window $W=\max(w,180)$:
+\[
+\hat\beta_t=\clip\Bigl(\frac{\Cov^{(W)}(r_i,r_m)}{\Var^{(W)}(r_m)},-0.5,2.8\Bigr),\quad
+\varepsilon_t=r_{i,t}-\hat\beta_t r_{m,t},\quad
+\text{ResMom}_w=\clip\!\Bigl(\frac{\sum_{\text{eval}}\varepsilon_{t-k}}{\sigma(\varepsilon)\sqrt{w-k}},-4,4\Bigr),
+\]
+summed over $w-k$ days ending $k$ days ago ($w=126,k=5$ and $w=63,k=3$).
+
+\subsection{Frog-in-the-pan, 52-week anchor, jump ratio \src{factors.py}}
+\begin{align*}
+\mathrm{ID}_{63}&=\sgn\Bigl(\textstyle\sum_{63} r\Bigr)\bigl(\%\{r<-0.0005\}-\%\{r>0.0005\}\bigr),\qquad
+\text{dir\_fip}=\begin{cases}-\mathrm{ID}&s\sum r>0\\-|\mathrm{ID}|-0.5&\text{otherwise}\end{cases}\in[-1.5,1],\\
+\text{near\_hi}&=\clip\Bigl(\frac{C_t}{\max^{(252)}H},0.1,1\Bigr),\qquad \text{near\_lo}=\clip\Bigl(\frac{\min^{(252)}L}{C_t},0.1,1\Bigr),\\
+\mathrm{RV}&=\textstyle\sum_{20}r_t^2,\quad \mathrm{BV}=\frac{\pi}{2}\sum_{20}|r_t||r_{t-1}|,\quad \mathrm{JR}_{20}=\clip\Bigl(\frac{\mathrm{RV}-\mathrm{BV}}{\mathrm{RV}},0,1\Bigr).
+\end{align*}
+The anchor used is \code{near\_hi} for demand and \code{near\_lo} for supply.
+
+%=====================================================================
+\section{Trade construction \src{backtest.py, strategies\_v2.py}}
+\subsection{Prices, cost and size}
+Entry $E=P_{\text{LTF}}$, stop $S=D_{\text{LTF}}$, risk $R=|E-S|$, $\rho=R/E$. Round-trip cost $c=0.20\%$:
+\[
+\text{cost\_in\_R}=\frac{c}{\rho},\qquad
+\text{eff\_cost\_in\_R}=\frac{\max(0.0012,\;0.0008+\text{cs\_spread}_{20})}{\rho},\qquad
+q=\min\Bigl(\Bigl\lfloor\frac{1000}{R}\Bigr\rfloor,\Bigl\lfloor\frac{100\,000}{E}\Bigr\rfloor\Bigr).
+\]
+Target $T=E+s\,\mathrm{RR}\cdot R$ with base $\mathrm{RR}=2$ (MIT $3$, RMZ $2.5$).
+
+\subsection{Adaptive reward:risk}
+\begin{align*}
+\text{Kaminski--Lo (Iter 3): }&\mathrm{RR}\leftarrow\begin{cases}\mathrm{RR}+0.5 & \mathrm{VR}(4)\ge1.05\ \wedge\ s\cdot\text{TSMOM}>0.25\\ \max(1.5,\mathrm{RR}-0.25)& \mathrm{VR}(4)<0.85\ \wedge\ s\cdot\text{TSMOM}<-0.15\end{cases}\\
+\text{VRP (Iter 8): }&\mathrm{RR}\leftarrow\begin{cases}\min(4,\mathrm{RR}+0.35)& IV/RV\ge1.15\ \wedge\ s\cdot\text{TSMOM}>0.15\ \wedge\ \text{stress}<0.75\\ \max(1.5,\mathrm{RR}-0.35)&\text{stress}>1.25\end{cases}
+\end{align*}
+
+\subsection{Entry gates by iteration}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Iter 0b & strict no-lookahead trend, pre-breakout ATR, split guard (skip trades spanning a day with $|\ln(C_t/C_{t-1})|>0.30$), gap slippage $0.15\%$.\\
+Iter 1 & Osler cushion; $\text{cost\_in\_R}\le0.28$.\\
+Iter 2 & $\text{cs\_spread}_{20}\le0.012$; $s\cdot\text{ex}_{63}\ge-0.10$.\\
+Iter 7 (RMZ) & demand only; $s\cdot\text{ResMom}_{126}\ge1.40$, anchor $\ge0.90$, $\mathrm{ID}_{63}\le0.05$, leg-out RVOL $\ge1.20$, $\mathrm{JR}_{20}\le0.40$, cost\_in\_R $\le0.25$, weekly trend aligned; dropped if an MIT trade exists on the same (ticker, day, side).\\
+\bottomrule
+\end{tabularx}
+
+%=====================================================================
+\section{Exit simulation \src{exits.py, fast\_kernels.py}}
+\begin{itemize}
+\item \textbf{Fill:} first bar with $L_k\le E$ (demand). If it opens through $E$ the fill is $O_k$ (gap fill), otherwise $E$.
+\item \textbf{Realised R:} $r=s\,(X-F)/R$ for exit price $X$ and fill $F$. A gap through the stop exits at $X=O_j(1-0.0015)$ (demand) or $O_j(1+0.0015)$ (supply).
+\item \textbf{Ambiguity:} if stop and target both fall inside one 15m bar, or the fill bar touches target, the trade is replayed on 1-minute bars; within a bar the path $O\to L\to H\to C$ or $O\to H\to L\to C$ (nearest extreme first) orders the events. On daily bars (RMZ) the stop is assumed to hit first.
+\item \textbf{Breakeven ratchet:} after a completed bar reaches $E+s\,r_{\text{trig}}R$, the stop moves to $E+s\,r_{\text{lock}}R$.
+\item \textbf{Scale-out (RMZ, Iter 8):} at $+1.40R$ bank $f=25\%$ and lock the remainder at $+0.10R$:
+\[
+r=\underbrace{f\,\frac{s\,(X_{\text{sc}}-F)}{R}}_{\text{banked}}+(1-f)\,\frac{s\,(X-F)}{R},\qquad X_{\text{sc}}=E+1.40\,sR .
+\]
+\item \textbf{Time stop:} after \code{max\_hold} bars, exit at the last close.
+\item \textbf{Net result:} $\text{Rs}_{\text{gross}}=r\cdot qR$, $\;\text{Rs}_{\text{net}}=\text{Rs}_{\text{gross}}-c\cdot qE$, $\;r_{\text{net}}=\text{Rs}_{\text{net}}/(qR)=r-\frac{c\,qE}{qR}=r-\text{cost\_in\_R}$.
+\end{itemize}
+
+%=====================================================================
+\section{Risk multipliers \src{portfolio.py, meta\_model\_v2.py}}
+Each multiplier $m$ scales both position cost and P\&L.
+\begin{align*}
+\text{Iter 4 (Barroso):}\quad & v=0.6\,\clip(\text{barroso},0.65,1.75)+0.4\,\clip(\text{yz\_ratio},0.65,1.75),\\
+& m_{\text{vol}}=\clip(1/v,\,0.60,\,1.35)\\
+\text{Iter 4 (Daniel--Moskowitz):}\quad & m_{\text{br}}=\begin{cases}0.55 & \text{demand}\wedge(\text{dm\_crash}\vee\text{breadth}_{50}<0.30)\\ 0.60&\text{supply}\wedge\text{breadth}_{50}>0.72\\ 1.12 & \text{otherwise, if } s\cdot\text{TSMOM}>0.25\\ 1&\text{else}\end{cases}\\
+\text{Iter 4 (combined):}\quad & m_4=\clip(m_{\text{vol}}m_{\text{br}},\,0.45,\,1.55)\\
+\text{Iter 6 (volume tilt):}\quad & m_6=\clip\bigl(0.95+0.10\ln(1+\max(0,\text{RVOL}_{\text{leg}}-1)),\,0.90,\,1.18\bigr)\\
+\text{Iter 8 (macro tilt):}\quad & m_8=\begin{cases}0.85&\text{stress}>1.25\\1.12&\text{vrp\_z}>-0.15\wedge\text{stress}<0.75\\1&\text{else}\end{cases}
+\end{align*}
+
+%=====================================================================
+\section{Meta-labelling and probability calibration}
+\subsection{Sample uniqueness and purged CV \src{meta\_model.py}}
+For trade $i$ alive on days $\mathcal{T}_i$ and concurrency $c_t=\#\{j:t\in\mathcal{T}_j\}$:
+\[
+\bar u_i=\frac{1}{|\mathcal{T}_i|}\sum_{t\in\mathcal{T}_i}\frac1{c_t},\qquad w_i=\bar u_i\big/\overline{\bar u}.
+\]
+For validation year $[v_s,v_e)$, training keeps only trades with entry $<v_s$ \emph{and} exit $<v_s-5$ days (5-day embargo). Folds expand yearly (2023, 2024, 2025), then the frozen pre-2026 model scores 2026.
+
+\subsection{Base3 ensemble (Iter 5)}
+24 standardised features $\mathbf{x}$ (cost, spread, YZ, geometry, trend, regime). L2 logistic regression, $C=0.02$:
+\[
+\min_{\bm\theta}\ \frac{1}{2C}\|\bm\theta\|^2+\sum_i w_i\,\ell\bigl(y_i,\sigma(\bm\theta^\top\mathbf{x}_i)\bigr),\qquad
+p_{\text{raw}}=0.7\,p_{\text{LR}}+0.3\,p_{\text{ET}},
+\]
+with ExtraTrees (150 trees, depth 3, leaf $\ge15$). Empirical-Bayes combo prior and shrinkage ($m=15$, $\lambda_s=0.25$):
+\[
+\pi_k=\frac{\sum_{i\in k}w_iy_i+m\,\bar\pi}{\sum_{i\in k}w_i+m},\qquad \hat p=(1-\lambda_s)\,p_{\text{raw}}+\lambda_s\,\pi_{\text{combo}} .
+\]
+
+\subsection{Cost-adjusted Kelly \src{meta\_model.py}}
+With win payoff $W=\max(0.05,\mathrm{RR}-\text{cost\_in\_R})$, loss $L=1+\text{cost\_in\_R}$, odds $b=W/L$:
+\[
+\mathbb{E}[r_{\text{net}}]=\hat pW-(1-\hat p)L,\qquad f^{\star}=\max\Bigl(0,\frac{\hat pb-(1-\hat p)}{b}\Bigr).
+\]
+Iter 5 keeps a trade if $\mathbb{E}[r_{\text{net}}]\ge0$ \emph{or} its edge ranks in the top $55\%$ of the training edges; size $m_5=\clip\bigl(m_4\cdot\clip(0.70+1.8f^{\star},0.60,1.45),\,0.45,1.70\bigr)$.
+
+\subsection{Inductive Venn--Abers calibration (Iter 9, RMZ) \src{meta\_model\_v2.py}}
+A 10-feature L2 logistic ($C=0.05$) produces scores $s_i$ out-of-fold (3 contiguous, purged blocks). For a test score $s^{\star}$, fit two isotonic regressions on the calibration set augmented with $(s^{\star},0)$ and $(s^{\star},1)$:
+\[
+p_0=g_0(s^{\star}),\quad p_1=g_1(s^{\star}),\qquad p_{\text{VA}}=\frac{p_1}{1-p_0+p_1},\qquad u=p_1-p_0 .
+\]
+Uncertainty-penalised probability ($\lambda=0.15$) and prior blend:
+\[
+\hat p=0.7\,\clip(p_{\text{VA}}-\lambda u,\,0.05,0.95)+0.3\,\bar y_w .
+\]
+Keep if edge rank $\ge 1-0.85$ or edge $\ge$ the training 15th percentile; size $m_9=m\cdot\clip(0.88+1.35f^{\star},0.75,1.35)$.
+
+%=====================================================================
+\section{Portfolio engine \src{portfolio\_v2.py, stats.py}}
+Trades are processed in fill order; closed trades settle into equity $W_t$ and high-water mark $M_t=\max_{\tau\le t}W_\tau$.
+\subsection{Grossman--Zhou drawdown control (Iter 10)}
+With drawdown budget $\delta=0.10$ (floor $\alpha M_t$, $\alpha=1-\delta$):
+\[
+g_t=\clip\Bigl(\frac{W_t-\alpha M_t}{M_t-\alpha M_t},\,0.45,\,1\Bigr),\qquad
+\text{scale}=\frac{0.004\,W_t}{1000}\cdot g_t\cdot m_{\text{trade}}\cdot m_{\text{sleeve}} .
+\]
+Position cost and P\&L are the unscaled values times \emph{scale}. Constraints, in order: notional $\le0.65\,W_t$; at most 2 open positions per sector; free cash $W_t-\text{deployed}$ must cover the position (partial fill allowed if $\ge25\%$ of target); total deployed $\le W_t$ (1$\times$ cash, no leverage).
+
+Optional sleeve weight (off in production): $\bar r_k=\frac{\sum r_k+20\,\bar r}{n_k+20}$, $m_{\text{sleeve}}=\clip(1+0.55(\bar r_k-\max(0,\bar r)),0.7,1.4)$.
+
+\subsection{Fixed-size simulator (Iters 0--9)}
+Same chronology with fixed unit risk Rs\,1\,000$\times m$, capital Rs\,3\,00\,000, sector cap 2; a trade is skipped if $\text{deployed}+\text{cost}>\text{capital}$.
+
+%=====================================================================
+\section{Performance statistics \src{stats.py}}
+Daily P\&L is booked on exit day over business days; $W_t=W_0+\sum_{\tau\le t}\text{PnL}_\tau$, $r_t=\text{PnL}_t/W_{t-1}$.
+\begin{align*}
+\mathrm{DD}_t&=\frac{W_t-\max_{\tau\le t}W_\tau}{\max_{\tau\le t}W_\tau},\quad \mathrm{MaxDD}=|\min_t \mathrm{DD}_t|,\quad
+\mathrm{CAGR}=\Bigl(\frac{W_0+\text{PnL}}{W_0}\Bigr)^{1/Y}-1,\quad \text{Calmar}=\frac{\mathrm{CAGR}}{\mathrm{MaxDD}},\\
+\text{Sharpe}&=\frac{\bar r}{\sigma_r}\sqrt{252},\qquad
+\text{Sortino}=\frac{\bar r}{\sqrt{\overline{r^2\mid r<0}}}\sqrt{252},\qquad
+\text{PF}=\frac{\sum\text{wins}}{|\sum\text{losses}|}.
+\end{align*}
+\subsection{Deflated Sharpe ratio (Bailey \& L\'opez de Prado)}
+With per-period $\widehat{SR}$, skewness $\gamma_3$, Pearson kurtosis $\gamma_4$, $T$ observations and $N$ trials ($N=82$ for Iter 10), $\gamma_E\approx0.5772$:
+\[
+SR_0=\sqrt{\tfrac{1}{T-1}}\Bigl[(1-\gamma_E)\Phi^{-1}\!\bigl(1-\tfrac1N\bigr)+\gamma_E\Phi^{-1}\!\bigl(1-\tfrac1{Ne}\bigr)\Bigr],\qquad
+\mathrm{DSR}=\Phi\!\left(\frac{(\widehat{SR}-SR_0)\sqrt{T-1}}{\sqrt{1-\gamma_3\widehat{SR}+\frac{\gamma_4-1}{4}\widehat{SR}^2}}\right).
+\]
+\subsection{Monthly block bootstrap}
+Trades are grouped into calendar months $\{G_j\}_{j=1}^{M}$. Each of 2000 replicates resamples $M$ months with replacement:
+\[
+\hat\theta^{\star}=\frac{\sum_{j\in\text{sample}}\sum_{i\in G_j}x_i}{\sum_{j\in\text{sample}}|G_j|},\qquad
+\text{CI}_{95}=[Q_{2.5\%},Q_{97.5\%}](\hat\theta^{\star}).
+\]
+The paired version resamples the same months for two strategies and reports $\hat\theta^{\star}_A-\hat\theta^{\star}_B$; the audit's one-sided $p$-values test whether that difference is $\le0$.
+
+\subsection{Live-desk explainability \src{api\_v2.py}}
+For a scanned setup $\mathbf{x}$ (standardised), the 10 nearest historical trades are taken by Euclidean distance $\|\mathbf{x}_j-\mathbf{x}\|_2$. Novelty is the percentile of their mean distance $\bar d_{10}$ among leave-one-out historical mean distances; $\ge95\%$ flags the setup as unusual.
+
+%=====================================================================
+\section{Validation windows}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Window A & Purged walk-forward, 2023-01-01 to 2025-12-31; all design and thresholds fixed here.\\
+Window B & Untouched holdout, 2026-01-01 to 2026-10-01, scored once by frozen pre-2026 models.\\
+Combined & 2023-01-01 to 2026-10-01 (headline table in \code{README.md}).\\
+Window D & Live Q4 2026, 2026-10-02 to 2026-12-11, newly fetched bars.\\
+\bottomrule
+\end{tabularx}
+
+\end{document}

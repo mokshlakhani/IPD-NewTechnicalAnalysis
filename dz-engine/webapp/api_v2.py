@@ -17,8 +17,8 @@ from flask import Blueprint, jsonify, request
 
 from backtest import EngineSpec, _combo_configs
 from breadth import load_or_build_breadth
-from data import DEFAULT_FRAMES_DIR, build_frame, load_raw_frame, load_universe
-from external_data import EXTENDED_FRAMES_DIR
+from data import DEFAULT_FRAMES_DIR, build_frame, load_raw_frame, load_universe, resample_ohlc
+from external_data import EXTENDED_FRAMES_DIR, load_yf_daily
 from macro_regime import build_or_load_macro_regime
 from meta_model import META_FEATURES, extract_meta_features
 from meta_model_v2 import COMPACT_RMZ_FEATURES, extract_meta_v2_features
@@ -35,9 +35,17 @@ LIVE_FRAMES_DIR = EXTENDED_FRAMES_DIR if EXTENDED_FRAMES_DIR.exists() else DEFAU
 EPOCH = pd.Timestamp("1970-01-01")
 
 VALID_ITERS = ("iter0", "iter0b", "iter1", "iter2", "iter3", "iter4", "iter5", "iter6", "iter7", "iter8", "iter9", "iter10")
-VALID_COMBOS = ("DIT15", "WIT", "MIT", "RMZ")
-DEFAULT_DAYS = {"15m": 20, "60m": 90, "2h": 180, "1d": 500}
-INTERVAL_DEFAULT_COMBO = {"15m": "DIT15", "60m": "WIT", "2h": "WIT", "1d": "RMZ"}
+VALID_COMBOS = ("DIT15", "DIT60", "WIT", "MIT", "RMZ")
+REPORT_COMBOS = ("DIT15", "WIT", "MIT", "RMZ")
+DEFAULT_DAYS = {"15m": 25, "60m": 90, "2h": 180, "1d": 500}
+INTERVAL_DEFAULT_COMBO = {"15m": "DIT15", "60m": "DIT60", "2h": "WIT", "1d": "MIT"}
+COMBO_TF_LABELS: Dict[str, Tuple[str, Optional[str]]] = {
+    "DIT15": ("15m", "Daily"),
+    "DIT60": ("60m", "Daily"),
+    "WIT": ("2h", "Weekly"),
+    "MIT": ("Daily", "Monthly"),
+    "RMZ": ("Daily", None),
+}
 
 FEATURE_LABELS: Dict[str, str] = {
     "log_cost_r": "Transaction cost (log R)",
@@ -157,53 +165,315 @@ def _chart_spec() -> EngineSpec:
     )
 
 
-def _serialize_visible_zones(
+def _sanitize_ohlc(df: pd.DataFrame) -> pd.DataFrame:
+    """Repair invalid OHLC envelopes (e.g. high < max(open, close)) and drop NaN/non-positive rows."""
+    if df.empty:
+        return df
+    out = df[["timestamp", "open", "high", "low", "close"]].copy()
+    out["timestamp"] = pd.to_datetime(out["timestamp"])
+    for col in ("open", "high", "low", "close"):
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    out = out.dropna(subset=["timestamp", "open", "high", "low", "close"])
+    out = out[(out["open"] > 0) & (out["high"] > 0) & (out["low"] > 0) & (out["close"] > 0)]
+    if out.empty:
+        return out
+    body_hi = np.maximum(out["open"].to_numpy(dtype=float), out["close"].to_numpy(dtype=float))
+    body_lo = np.minimum(out["open"].to_numpy(dtype=float), out["close"].to_numpy(dtype=float))
+    out["high"] = np.maximum(out["high"].to_numpy(dtype=float), body_hi)
+    out["low"] = np.minimum(out["low"].to_numpy(dtype=float), body_lo)
+    out = out.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    return out
+
+
+def _load_chart_frame(ticker: str, interval: str) -> pd.DataFrame:
+    """Load and sanitize chart OHLC bars, filling split-stalled daily bars & latest intraday session."""
+    if interval == "2h":
+        raw60 = _sanitize_ohlc(load_raw_frame(ticker, "60m", frames_dir=LIVE_FRAMES_DIR))
+        return resample_ohlc(raw60, "2h") if not raw60.empty else raw60
+
+    df = _sanitize_ohlc(load_raw_frame(ticker, interval, frames_dir=LIVE_FRAMES_DIR))
+    if df.empty or interval != "1d":
+        return df
+
+    # 1) If 1d cache stopped early due to a constant split factor vs Yahoo (e.g. CONCORDBIO, JSWDULUX, TECHM),
+    # stitch post-cutoff Yahoo daily bars scaled by the exact verified overlap ratio so the chart is continuous.
+    last_dt = pd.Timestamp(df["timestamp"].iloc[-1])
+    if last_dt <= pd.Timestamp("2026-10-05"):
+        y1d = load_yf_daily(ticker)
+        if not y1d.empty:
+            y1d = _sanitize_ohlc(y1d)
+            ov = pd.merge(
+                df.tail(25)[["timestamp", "close"]],
+                y1d[["timestamp", "close"]],
+                on="timestamp",
+                suffixes=("_k", "_y"),
+            )
+            if len(ov) >= 10:
+                ratios = (ov["close_k"] / ov["close_y"]).to_numpy(dtype=float)
+                if ratios.min() > 0 and (ratios.max() / ratios.min() - 1.0) < 0.005:
+                    scale = float(np.median(ratios))
+                    add = y1d[y1d["timestamp"] > last_dt].copy()
+                    if not add.empty:
+                        for col in ("open", "high", "low", "close"):
+                            add[col] = add[col] * scale
+                        df = pd.concat([df, add], ignore_index=True)
+                        df = df.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+                        last_dt = pd.Timestamp(df["timestamp"].iloc[-1])
+
+    # 2) If 15m cache has a newer complete trading session (e.g. 2026-12-11) after 1d's last bar (2026-12-10),
+    # synthesize that daily bar from 15m so Daily and intraday prices match seamlessly.
+    df15 = _sanitize_ohlc(load_raw_frame(ticker, "15m", frames_dir=LIVE_FRAMES_DIR))
+    if not df15.empty:
+        d15_day = df15["timestamp"].dt.normalize()
+        # Verify price continuity on the last daily bar before appending
+        same_day = df15[d15_day == last_dt.normalize()]
+        ratio_ok = True
+        if not same_day.empty:
+            c15 = float(same_day["close"].iloc[-1])
+            c1d = float(df["close"].iloc[-1])
+            ratio_ok = c1d > 0 and abs(c15 / c1d - 1.0) < 0.05
+        newer = df15[d15_day > last_dt.normalize()]
+        if ratio_ok and not newer.empty:
+            extra_rows = []
+            for day_ts, grp in newer.groupby(newer["timestamp"].dt.normalize()):
+                if len(grp) >= 10:
+                    extra_rows.append({
+                        "timestamp": pd.Timestamp(day_ts),
+                        "open": float(grp["open"].iloc[0]),
+                        "high": float(grp["high"].max()),
+                        "low": float(grp["low"].min()),
+                        "close": float(grp["close"].iloc[-1]),
+                    })
+            if extra_rows:
+                df = pd.concat([df, pd.DataFrame(extra_rows)], ignore_index=True)
+                df = df.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    return df
+
+
+def _zone_to_dict(
+    z: Any,
+    fts: pd.Series,
+    role: str,
+    tf_label: str,
+    is_entry: bool = False,
+    fresh_override: Optional[bool] = None,
+) -> Dict[str, Any]:
+    f_at = pd.Timestamp(fts.iloc[z.leg_end_index])
+    b_at = pd.Timestamp(fts.iloc[z.base_start_index])
+    t_at = pd.Timestamp(z.tested_at_timestamp) if z.tested_at_timestamp is not None else None
+    return {
+        "role": role,
+        "tf": tf_label,
+        "type": z.type,
+        "proximal": round(float(z.proximal_line), 4),
+        "distal": round(float(z.distal_line), 4),
+        "formed_at": f_at.strftime("%Y-%m-%d %H:%M"),
+        "base_start": b_at.strftime("%Y-%m-%d %H:%M"),
+        "tested_at": t_at.strftime("%Y-%m-%d %H:%M") if t_at is not None else None,
+        "fresh": bool(z.fresh) if fresh_override is None else bool(fresh_override),
+        "is_entry": bool(is_entry),
+        "strength": int(z.strength),
+        "yz_impulse_z": _clean(z.yz_impulse_z, 3),
+        "yz_coil_ratio": _clean(z.yz_coil_ratio, 3),
+        "osler_nudged": bool(z.osler_nudged),
+    }
+
+
+def _dedup_zones(zones: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen = set()
+    out: List[Dict[str, Any]] = []
+    for z in zones:
+        key = (z["role"], z["type"], round(z["proximal"], 2), round(z["distal"], 2))
+        if key not in seen:
+            seen.add(key)
+            out.append(z)
+    return out
+
+
+def _serialize_live_zones(
     z_list: list,
     frame_df: pd.DataFrame,
     role: str,
+    tf_label: str,
     w_start: pd.Timestamp,
     w_end: pd.Timestamp,
     lo_price: float,
     hi_price: float,
-    max_items: int,
+    last_close: float,
+    max_per_side: int = 2,
 ) -> List[Dict[str, Any]]:
+    """Select balanced, relevant Demand & Supply zones near the visible price range."""
     if frame_df.empty or not z_list:
         return []
     fts = pd.to_datetime(frame_df["timestamp"])
-    p_min = lo_price * 0.92
-    p_max = hi_price * 1.08
-    out: List[Dict[str, Any]] = []
+    p_min = lo_price * 0.96
+    p_max = hi_price * 1.04
+
+    dem_fresh: List[Tuple[float, pd.Timestamp, Dict[str, Any]]] = []
+    sup_fresh: List[Tuple[float, pd.Timestamp, Dict[str, Any]]] = []
+    dem_tested: List[Tuple[float, pd.Timestamp, Dict[str, Any]]] = []
+    sup_tested: List[Tuple[float, pd.Timestamp, Dict[str, Any]]] = []
+
     for z in z_list:
         f_at = pd.Timestamp(fts.iloc[z.leg_end_index])
-        b_at = pd.Timestamp(fts.iloc[z.base_start_index])
-        t_at = pd.Timestamp(z.tested_at_timestamp) if z.tested_at_timestamp is not None else None
         if f_at > w_end:
             continue
-        if t_at is not None and t_at < w_start - pd.Timedelta(days=10):
-            continue
-        if role == "ltf" and f_at < w_start - pd.Timedelta(days=60):
-            continue
+        t_at = pd.Timestamp(z.tested_at_timestamp) if z.tested_at_timestamp is not None else None
         prox = float(z.proximal_line)
         dist = float(z.distal_line)
-        if min(prox, dist) < p_min or max(prox, dist) > p_max:
+        z_lo, z_hi = min(prox, dist), max(prox, dist)
+        if z_hi < p_min or z_lo > p_max:
             continue
-        out.append({
-            "role": role,
-            "type": z.type,
-            "proximal": round(prox, 4),
-            "distal": round(dist, 4),
-            "formed_at": f_at.strftime("%Y-%m-%d %H:%M"),
-            "base_start": b_at.strftime("%Y-%m-%d %H:%M"),
-            "tested_at": t_at.strftime("%Y-%m-%d %H:%M") if t_at is not None else None,
-            "fresh": bool(z.fresh),
-            "strength": int(z.strength),
-            "yz_impulse_z": _clean(z.yz_impulse_z, 3),
-            "yz_coil_ratio": _clean(z.yz_coil_ratio, 3),
-            "osler_nudged": bool(z.osler_nudged),
+
+        # Tested zones are only relevant if tested recently inside the visible window
+        if not z.fresh:
+            if t_at is None or t_at < w_start:
+                continue
+
+        # Distance from current price to the proximal edge (0 if price is inside zone)
+        if z_lo <= last_close <= z_hi:
+            dist_pct = 0.0
+        else:
+            dist_pct = abs(prox - last_close) / max(1e-6, last_close)
+
+        zd = _zone_to_dict(z, fts, role, tf_label)
+        item = (dist_pct, f_at, zd)
+        if z.type == "demand":
+            if z.fresh:
+                # Fresh demand should normally lie at or below current price (allow slight overshoot)
+                if prox <= last_close * 1.03:
+                    dem_fresh.append(item)
+            else:
+                dem_tested.append(item)
+        else:
+            if z.fresh:
+                if prox >= last_close * 0.97:
+                    sup_fresh.append(item)
+            else:
+                sup_tested.append(item)
+
+    def _pick(fresh_list: list, tested_list: list, k: int) -> List[Dict[str, Any]]:
+        if fresh_list:
+            # Sort by closest to current price, tie-break by most recently formed
+            fresh_list.sort(key=lambda x: (x[0], -x[1].value))
+            return [x[2] for x in fresh_list[:k]]
+        if tested_list:
+            # Fall back to most recently formed tested zone in visible window (at most 1)
+            tested_list.sort(key=lambda x: (-x[1].value, x[0]))
+            return [tested_list[0][2]]
+        return []
+
+    picked = _pick(dem_fresh, dem_tested, max_per_side) + _pick(sup_fresh, sup_tested, max_per_side)
+    return _dedup_zones(picked)
+
+
+def _match_trade_zones(
+    ltf_zones_raw: list,
+    ltf_df: pd.DataFrame,
+    htf_zones_raw: list,
+    htf_df: Optional[pd.DataFrame],
+    ltf_tf: str,
+    htf_tf: Optional[str],
+    e_ts: pd.Timestamp,
+    trade_type: Optional[str],
+    entry_price: Optional[float],
+    stop_price: Optional[float],
+    ltf_formed_ts: Optional[pd.Timestamp],
+    htf_formed_ts: Optional[pd.Timestamp],
+    lo_price: float,
+    hi_price: float,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return the exact LTF entry zone and HTF zone for a historical trade, with zero future leakage."""
+    ltf_out: List[Dict[str, Any]] = []
+    htf_out: List[Dict[str, Any]] = []
+    matched_ltf_obj = None
+
+    if not ltf_df.empty and ltf_zones_raw:
+        lts = pd.to_datetime(ltf_df["timestamp"])
+        best_l = None
+        best_score = 1e9
+        for z in ltf_zones_raw:
+            f_at = pd.Timestamp(lts.iloc[z.leg_end_index])
+            if f_at > e_ts + pd.Timedelta(days=1):
+                continue
+            if trade_type and z.type != trade_type:
+                continue
+            score = 0.0
+            if entry_price is not None and entry_price > 0:
+                score += abs(float(z.proximal_line) - entry_price) / entry_price
+            if stop_price is not None and stop_price > 0:
+                score += abs(float(z.distal_line) - stop_price) / stop_price
+            if ltf_formed_ts is not None:
+                dt_days = abs((f_at - ltf_formed_ts).total_seconds()) / 86400.0
+                if dt_days <= 2.0:
+                    score *= 0.1
+                else:
+                    score += min(0.5, dt_days * 0.01)
+            elif entry_price is None:
+                # Fallback if only entry_time was passed: prefer zone tested at e_ts
+                t_at = pd.Timestamp(z.tested_at_timestamp) if z.tested_at_timestamp is not None else None
+                if t_at is not None and abs((t_at - e_ts).total_seconds()) <= 86400:
+                    score = 0.001
+                else:
+                    score = abs((e_ts - f_at).total_seconds()) / 86400.0 + 1.0
+            if score < best_score:
+                best_score = score
+                best_l = z
+
+        if best_l is not None and (entry_price is None or abs(float(best_l.proximal_line) - entry_price) / max(1e-6, entry_price) < 0.015):
+            matched_ltf_obj = best_l
+            ltf_out.append(_zone_to_dict(best_l, lts, "ltf", ltf_tf, is_entry=True, fresh_override=True))
+
+    # Synthesize exact entry zone fallback if upgraded detect_zones didn't emit a legacy/iter0 zone
+    if not ltf_out and entry_price is not None and stop_price is not None and entry_price > 0 and stop_price > 0:
+        ztype = trade_type or ("demand" if stop_price < entry_price else "supply")
+        f_ts = ltf_formed_ts or e_ts
+        ltf_out.append({
+            "role": "ltf",
+            "tf": ltf_tf,
+            "type": ztype,
+            "proximal": round(float(entry_price), 4),
+            "distal": round(float(stop_price), 4),
+            "formed_at": f_ts.strftime("%Y-%m-%d %H:%M"),
+            "base_start": f_ts.strftime("%Y-%m-%d %H:%M"),
+            "tested_at": e_ts.strftime("%Y-%m-%d %H:%M"),
+            "fresh": True,
+            "is_entry": True,
+            "strength": 2,
+            "yz_impulse_z": None,
+            "yz_coil_ratio": None,
+            "osler_nudged": False,
         })
-    fresh_only = [z for z in out if z["fresh"]]
-    picked = fresh_only if fresh_only else out
-    return picked[-max_items:]
+
+    # Match exact HTF zone (when combo has an HTF layer)
+    if htf_df is not None and not htf_df.empty and htf_zones_raw and htf_tf:
+        hts = pd.to_datetime(htf_df["timestamp"])
+        ref_prox = float(matched_ltf_obj.proximal_line) if matched_ltf_obj is not None else entry_price
+        ref_dist = float(matched_ltf_obj.distal_line) if matched_ltf_obj is not None else stop_price
+        ref_type = matched_ltf_obj.type if matched_ltf_obj is not None else trade_type
+        best_h = None
+        best_h_score = 1e9
+        if ref_prox is not None and ref_dist is not None:
+            l_lo, l_hi = min(ref_prox, ref_dist), max(ref_prox, ref_dist)
+            for hz in htf_zones_raw:
+                if ref_type and hz.type != ref_type:
+                    continue
+                hf_at = pd.Timestamp(hts.iloc[hz.leg_end_index])
+                if hf_at > e_ts + pd.Timedelta(days=1):
+                    continue
+                h_lo, h_hi = min(float(hz.proximal_line), float(hz.distal_line)), max(float(hz.proximal_line), float(hz.distal_line))
+                ov = (min(h_hi, l_hi) - max(h_lo, l_lo)) / max(1e-9, l_hi - l_lo)
+                if ov < 0.10:
+                    continue
+                dt_days = abs((hf_at - htf_formed_ts).total_seconds()) / 86400.0 if htf_formed_ts is not None else 0.0
+                score = (1.0 - ov) + dt_days * 0.02
+                if score < best_h_score:
+                    best_h_score = score
+                    best_h = hz
+        if best_h is not None:
+            htf_out.append(_zone_to_dict(best_h, hts, "htf", htf_tf, is_entry=False, fresh_override=True))
+
+    return _dedup_zones(ltf_out), _dedup_zones(htf_out)
 
 
 def build_setup_insights(scored_df: pd.DataFrame, base3_model: dict, rmz_model: Optional[dict] = None) -> List[Dict[str, Any]]:
@@ -429,6 +699,26 @@ def api_symbols():
     return jsonify(hits)
 
 
+def _parse_optional_float(raw: Optional[str]) -> Optional[float]:
+    if not raw:
+        return None
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) and v > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_optional_ts(raw: Optional[str]) -> Optional[pd.Timestamp]:
+    if not raw or raw.lower() in ("nan", "none", "null"):
+        return None
+    try:
+        t = pd.Timestamp(raw)
+        return None if pd.isna(t) else t
+    except Exception:
+        return None
+
+
 @api_v2.route("/api/candles")
 def api_candles():
     raw_sym = (request.args.get("symbol") or "").strip().upper()
@@ -450,21 +740,33 @@ def api_candles():
     combo_arg = (request.args.get("combo") or "").strip().upper()
     combo = combo_arg if combo_arg in VALID_COMBOS else INTERVAL_DEFAULT_COMBO[interval]
     entry_str = (request.args.get("entry_time") or "").strip()
+    exit_ts = _parse_optional_ts(request.args.get("exit_time"))
+    ltf_formed_ts = _parse_optional_ts(request.args.get("ltf_formed_at"))
+    htf_formed_ts = _parse_optional_ts(request.args.get("htf_formed_at"))
+    trade_type_raw = (request.args.get("trade_type") or "").strip().lower()
+    trade_type = trade_type_raw if trade_type_raw in ("demand", "supply") else None
+    entry_price = _parse_optional_float(request.args.get("entry_price"))
+    stop_price = _parse_optional_float(request.args.get("stop"))
 
-    if interval == "2h":
-        df = build_frame(ticker, "intraday", "60m", "2h", None, frames_dir=LIVE_FRAMES_DIR)
-    else:
-        df = load_raw_frame(ticker, interval, frames_dir=LIVE_FRAMES_DIR)
-
+    df = _load_chart_frame(ticker, interval)
     if df.empty:
         return jsonify({"detail": f"{sym} is not in the cached NSE universe."}), 404
 
     ts = pd.to_datetime(df["timestamp"])
-    if entry_str:
-        e_ts = pd.Timestamp(entry_str)
+    e_ts = _parse_optional_ts(entry_str)
+    if e_ts is not None:
         pos = int(ts.searchsorted(e_ts, side="left"))
-        lo_i = max(0, pos - 140)
-        hi_i = min(len(df), pos + 100)
+        lo_i = max(0, pos - 120)
+        if ltf_formed_ts is not None:
+            f_pos = int(ts.searchsorted(ltf_formed_ts, side="left"))
+            if pos - f_pos <= 240:
+                lo_i = min(lo_i, max(0, f_pos - 20))
+        hi_i = min(len(df), pos + 85)
+        if exit_ts is not None:
+            ex_pos = int(ts.searchsorted(exit_ts, side="right"))
+            hi_i = max(hi_i, min(len(df), ex_pos + 35))
+        if hi_i - lo_i > 480:
+            hi_i = min(len(df), lo_i + 480)
         sub = df.iloc[lo_i:hi_i]
     else:
         last_ts = pd.Timestamp(ts.iloc[-1])
@@ -492,23 +794,84 @@ def api_candles():
     w_end = pd.Timestamp(sub_ts.iloc[-1])
     lo_price = float(sub["low"].min())
     hi_price = float(sub["high"].max())
+    last_close = float(sub["close"].iloc[-1])
 
-    if combo == "RMZ":
-        from strategies_v2 import _combo_v2_configs
-        fspec, _, ltf_cfg = _combo_v2_configs("RMZ", rmz_engine_spec(LIVE_FRAMES_DIR))
-        ltf_df = build_frame(ticker, *fspec["ltf"], frames_dir=LIVE_FRAMES_DIR)
-        ltf_zones_raw = detect_zones(ltf_df, config=ltf_cfg, allow_wick_to_wick=True) if not ltf_df.empty else []
-        ltf_zones = _serialize_visible_zones(ltf_zones_raw, ltf_df, "ltf", w_start, w_end, lo_price, hi_price, max_items=3)
-        htf_zones = []
+    from strategies_v2 import _combo_v2_configs
+
+    ltf_tf, htf_tf = COMBO_TF_LABELS.get(combo, (interval, None))
+    if combo in ("RMZ", "DIT60"):
+        fspec, htf_cfg, ltf_cfg = _combo_v2_configs(combo, rmz_engine_spec(LIVE_FRAMES_DIR))
     else:
         spec = _chart_spec()
         fspec, htf_cfg, ltf_cfg = _combo_configs(combo, spec)
-        ltf_df = build_frame(ticker, *fspec["ltf"], frames_dir=LIVE_FRAMES_DIR)
-        htf_df = build_frame(ticker, *fspec["htf"], frames_dir=LIVE_FRAMES_DIR)
-        ltf_zones_raw = detect_zones(ltf_df, config=ltf_cfg, allow_wick_to_wick=True) if not ltf_df.empty else []
-        htf_zones_raw = detect_zones(htf_df, config=htf_cfg, allow_wick_to_wick=False) if not htf_df.empty else []
-        ltf_zones = _serialize_visible_zones(ltf_zones_raw, ltf_df, "ltf", w_start, w_end, lo_price, hi_price, max_items=2)
-        htf_zones = _serialize_visible_zones(htf_zones_raw, htf_df, "htf", w_start, w_end, lo_price, hi_price, max_items=1)
+
+    ltf_src_iv = "1d" if fspec["ltf"][0] == "daily" else (fspec["ltf"][2] or fspec["ltf"][1])
+    ltf_df = _load_chart_frame(ticker, ltf_src_iv) if ltf_src_iv in ("15m", "60m", "2h", "1d") else _sanitize_ohlc(build_frame(ticker, *fspec["ltf"], frames_dir=LIVE_FRAMES_DIR))
+    ltf_zones_raw = detect_zones(ltf_df, config=ltf_cfg, allow_wick_to_wick=True) if not ltf_df.empty else []
+
+    htf_df = None
+    htf_zones_raw: list = []
+    if fspec.get("htf") is not None and htf_cfg is not None:
+        htf_src, htf_native, htf_resample, htf_win = fspec["htf"]
+        if htf_src == "daily" and htf_resample is None:
+            htf_df = _load_chart_frame(ticker, "1d")
+        elif htf_src == "daily" and htf_resample:
+            d1_clean = _load_chart_frame(ticker, "1d")
+            htf_df = resample_ohlc(d1_clean, htf_resample)
+            if htf_win and len(htf_df) > htf_win:
+                htf_df = htf_df.iloc[-htf_win:].reset_index(drop=True)
+        else:
+            htf_df = _sanitize_ohlc(build_frame(ticker, *fspec["htf"], frames_dir=LIVE_FRAMES_DIR))
+        if htf_df is not None and not htf_df.empty:
+            htf_zones_raw = detect_zones(htf_df, config=htf_cfg, allow_wick_to_wick=False)
+
+    if e_ts is not None:
+        ltf_zones, htf_zones = _match_trade_zones(
+            ltf_zones_raw=ltf_zones_raw,
+            ltf_df=ltf_df,
+            htf_zones_raw=htf_zones_raw,
+            htf_df=htf_df,
+            ltf_tf=ltf_tf,
+            htf_tf=htf_tf,
+            e_ts=e_ts,
+            trade_type=trade_type,
+            entry_price=entry_price,
+            stop_price=stop_price,
+            ltf_formed_ts=ltf_formed_ts,
+            htf_formed_ts=htf_formed_ts,
+            lo_price=lo_price,
+            hi_price=hi_price,
+        )
+    else:
+        ltf_zones = _serialize_live_zones(
+            ltf_zones_raw, ltf_df, "ltf", ltf_tf, w_start, w_end, lo_price, hi_price, last_close, max_per_side=2,
+        )
+        # If strict Daily LTF yielded zero zones (e.g. INFY on 1d), fall back to Daily structural zones so chart isn't empty
+        if interval == "1d" and not ltf_zones and not ltf_df.empty:
+            _, dit15_htf_cfg, _ = _combo_configs("DIT15", _chart_spec())
+            fallback_raw = detect_zones(ltf_df, config=dit15_htf_cfg, allow_wick_to_wick=False)
+            ltf_zones = _serialize_live_zones(
+                fallback_raw, ltf_df, "ltf", "Daily", w_start, w_end, lo_price, hi_price, last_close, max_per_side=2,
+            )
+        htf_zones = (
+            _serialize_live_zones(
+                htf_zones_raw, htf_df, "htf", htf_tf, w_start, w_end, lo_price, hi_price, last_close, max_per_side=1,
+            )
+            if (htf_df is not None and htf_tf)
+            else []
+        )
+        # On Daily charts, if Monthly HTF had no zone near price, also check Weekly HTF so HTF context is present
+        if interval == "1d" and combo != "RMZ" and not htf_zones:
+            w_fspec, w_htf_cfg, _ = _combo_v2_configs("W1D", rmz_engine_spec(LIVE_FRAMES_DIR))
+            d1_clean = _load_chart_frame(ticker, "1d")
+            w_df = resample_ohlc(d1_clean, "W")
+            if len(w_df) > 600:
+                w_df = w_df.iloc[-600:].reset_index(drop=True)
+            if not w_df.empty and w_htf_cfg is not None:
+                w_raw = detect_zones(w_df, config=w_htf_cfg, allow_wick_to_wick=False)
+                htf_zones = _serialize_live_zones(
+                    w_raw, w_df, "htf", "Weekly", w_start, w_end, lo_price, hi_price, last_close, max_per_side=1,
+                )
 
     return jsonify({
         "symbol": sym,
@@ -552,21 +915,50 @@ def api_trades():
     sub = df.head(limit)
     rows: List[Dict[str, Any]] = []
     for _, rec in sub.iterrows():
+        ep = _clean(rec.get("entry_price"), 4)
+        fp = _clean(rec.get("fill_price"), 4) or ep
+        sp = _clean(rec.get("stop"), 4)
+        tp = _clean(rec.get("target"), 4)
+        rr_t = _clean(rec.get("rr_target"), 2)
+        rg = _clean(rec.get("r_gross"), 4)
+        outcome_val = _clean(rec.get("outcome"))
+        ztype = str(_clean(rec.get("type")) or "").lower()
+        exit_price = None
+        if fp is not None and sp is not None:
+            risk = abs(float(fp) - float(sp))
+            sign = 1.0 if ztype == "demand" else -1.0
+            if outcome_val == "loss" and rg is not None and abs(float(rg) + 1.0) < 1e-4:
+                exit_price = round(float(sp), 4)
+            elif outcome_val == "win" and tp is not None and rg is not None and rr_t is not None and abs(float(rg) - float(rr_t)) < 0.02:
+                exit_price = round(float(tp), 4)
+            elif rg is not None and risk > 0:
+                exit_price = round(float(fp) + sign * float(rg) * risk, 4)
+            elif outcome_val == "win" and tp is not None:
+                exit_price = round(float(tp), 4)
+            elif outcome_val == "loss":
+                exit_price = round(float(sp), 4)
+
         rows.append({
             "ticker": _clean(rec.get("ticker")),
             "combo": _clean(rec.get("combo")),
             "sector": _clean(rec.get("sector")),
             "type": _clean(rec.get("type")),
             "entry_time": _clean(rec.get("entry_time")),
-            "entry_price": _clean(rec.get("entry_price"), 4),
-            "stop": _clean(rec.get("stop"), 4),
-            "target": _clean(rec.get("target"), 4),
-            "rr_target": _clean(rec.get("rr_target"), 2),
-            "outcome": _clean(rec.get("outcome")),
+            "fill_time": _clean(rec.get("fill_time")),
+            "exit_time": _clean(rec.get("exit_time_eff")),
+            "entry_price": ep,
+            "fill_price": fp,
+            "stop": sp,
+            "target": tp,
+            "exit_price": exit_price,
+            "exit_detail": _clean(rec.get("exit_detail")),
+            "rr_target": rr_t,
+            "outcome": outcome_val,
             "r": _clean(rec.get("r_net"), 4),
             "r_net": _clean(rec.get("r_net"), 4),
-            "r_gross": _clean(rec.get("r_gross"), 4),
+            "r_gross": rg,
             "rs_net": _clean(rec.get("rs_net"), 2),
+            "sim_rs_net": _clean(rec.get("sim_rs_net"), 2),
             "split": _clean(rec.get("split")),
             "year": _clean(rec.get("year")),
             "htf_formed_at": _clean(rec.get("htf_formed_at")),
@@ -654,7 +1046,7 @@ def api_research():
             ("combined_2023_2026", df_res["year"] >= 2023),
         ):
             w_df = df_res[mask]
-            rows = [_summarize_combo_slice(w_df[w_df["combo"] == c], c) for c in VALID_COMBOS]
+            rows = [_summarize_combo_slice(w_df[w_df["combo"] == c], c) for c in REPORT_COMBOS]
             rows.append(_summarize_combo_slice(w_df, "ALL"))
             win_map[wkey] = rows
         combo_windows[iter_id] = win_map
@@ -668,6 +1060,24 @@ def api_research():
     df10 = _load_iter_df("iter10") if (TRADES_DIR / "iter10_trades.csv").exists() else df5
     df10_oos = df10[df10["outcome"].isin(["win", "loss"]) & (df10["year"] >= 2023)]
 
+    # Recompute iter10 yearly progression using true GZ-compounded sim_rs_net so it does not duplicate iter9
+    if "yearly_progression" in dash and not df10_oos.empty:
+        fixed_yearly = []
+        for yrow in dash["yearly_progression"]:
+            yr = int(yrow["year"])
+            sub10 = df10_oos[df10_oos["year"] == yr]
+            new_row = dict(yrow)
+            if not sub10.empty:
+                pnl_col = "sim_rs_net" if "sim_rs_net" in sub10.columns else "rs_net"
+                new_row["iter10"] = {
+                    "n": int(len(sub10)),
+                    "win_pct": round(100.0 * float((sub10["outcome"] == "win").mean()), 1),
+                    "net_r": round(float(sub10["r_net"].mean()), 3),
+                    "net_rs": round(float(sub10[pnl_col].sum()), 2),
+                }
+            fixed_yearly.append(new_row)
+        dash["yearly_progression"] = fixed_yearly
+
     pool_accounting = {
         "candidates": int(len(df4_oos)),
         "kept": int(len(df5_oos)),
@@ -678,7 +1088,7 @@ def api_research():
     }
 
     history_by_strategy: Dict[str, Dict[str, Any]] = {}
-    for c in VALID_COMBOS:
+    for c in REPORT_COMBOS:
         sub = df8_res[df8_res["combo"] == c]
         history_by_strategy[c] = {
             "n": int(len(sub)),

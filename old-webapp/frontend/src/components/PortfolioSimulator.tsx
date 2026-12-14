@@ -59,8 +59,8 @@ export default function PortfolioSimulator() {
         fontSize: 11,
       },
       grid: { vertLines: { color: 'rgba(148,163,184,0.06)' }, horzLines: { color: 'rgba(148,163,184,0.06)' } },
-      rightPriceScale: { borderColor: 'rgba(148,163,184,0.16)' },
-      timeScale: { borderColor: 'rgba(148,163,184,0.16)' },
+      rightPriceScale: { borderColor: 'rgba(148,163,184,0.16)', scaleMargins: { top: 0.14, bottom: 0.12 } },
+      timeScale: { borderColor: 'rgba(148,163,184,0.16)', rightOffset: 4 },
     })
     const area = chart.addSeries(AreaSeries, {
       lineColor: '#34d399',
@@ -68,6 +68,7 @@ export default function PortfolioSimulator() {
       bottomColor: 'rgba(52, 211, 153, 0.02)',
       lineWidth: 2,
       priceLineVisible: false,
+      lastValueVisible: false,
     })
     area.setData(sim.dates.map((d, i) => ({ time: d, value: sim.equity_curve![i] })))
     chart.timeScale().fitContent()

@@ -27,13 +27,13 @@ export default function MacroRegimeChart({
         fontSize: 11,
       },
       grid: { vertLines: { color: 'rgba(148,163,184,0.07)' }, horzLines: { color: 'rgba(148,163,184,0.07)' } },
-      rightPriceScale: { borderColor: 'rgba(148,163,184,0.16)' },
-      timeScale: { borderColor: 'rgba(148,163,184,0.16)' },
+      rightPriceScale: { borderColor: 'rgba(148,163,184,0.16)', scaleMargins: { top: 0.14, bottom: 0.14 } },
+      timeScale: { borderColor: 'rgba(148,163,184,0.16)', rightOffset: 6 },
     })
 
     if (view === 'vix_vrp') {
-      const s1 = chart.addSeries(LineSeries, { color: '#34d399', lineWidth: 2, title: 'India VIX %' })
-      const s2 = chart.addSeries(LineSeries, { color: '#38bdf8', lineWidth: 2, title: 'NIFTY RV20 %' })
+      const s1 = chart.addSeries(LineSeries, { color: '#34d399', lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
+      const s2 = chart.addSeries(LineSeries, { color: '#38bdf8', lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
       s1.setData(timeline.filter((p) => p.india_vix != null).map((p) => ({ time: p.date, value: p.india_vix! })))
       s2.setData(timeline.filter((p) => p.nifty_rv20 != null).map((p) => ({ time: p.date, value: p.nifty_rv20! })))
     } else if (view === 'breadth') {
@@ -42,11 +42,12 @@ export default function MacroRegimeChart({
         topColor: 'rgba(52,211,153,0.28)',
         bottomColor: 'rgba(52,211,153,0.02)',
         lineWidth: 2,
-        title: '% > 50 DMA',
+        priceLineVisible: false,
+        lastValueVisible: false,
       })
       s.setData(timeline.filter((p) => p.breadth_50dma != null).map((p) => ({ time: p.date, value: p.breadth_50dma! })))
     } else {
-      const s = chart.addSeries(LineSeries, { color: '#fb7185', lineWidth: 2, title: 'Macro Stress Z' })
+      const s = chart.addSeries(LineSeries, { color: '#fb7185', lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
       s.setData(timeline.filter((p) => p.macro_stress_score != null).map((p) => ({ time: p.date, value: p.macro_stress_score! })))
     }
     chart.timeScale().fitContent()
@@ -102,7 +103,32 @@ export default function MacroRegimeChart({
         </div>
       )}
 
-      <div ref={host} className="mt-3 h-[260px] w-full" aria-label="Macro and volatility regime chart" />
+      <div className="mt-3 flex flex-wrap gap-4 text-xs text-dim">
+        {view === 'vix_vrp' ? (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <i className="h-2 w-2 rounded-full bg-[#34d399]" aria-hidden="true" />
+              <span>India VIX (%)</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <i className="h-2 w-2 rounded-full bg-[#38bdf8]" aria-hidden="true" />
+              <span>NIFTY 20d Realized Vol (%)</span>
+            </span>
+          </>
+        ) : view === 'breadth' ? (
+          <span className="inline-flex items-center gap-1.5">
+            <i className="h-2 w-2 rounded-full bg-[#34d399]" aria-hidden="true" />
+            <span>NSE-500 Stocks Above 50 DMA (%)</span>
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1.5">
+            <i className="h-2 w-2 rounded-full bg-[#fb7185]" aria-hidden="true" />
+            <span>Global &amp; India Macro Stress Composite (z-score)</span>
+          </span>
+        )}
+      </div>
+
+      <div ref={host} className="mt-2 h-[260px] w-full" aria-label="Macro and volatility regime chart" />
     </section>
   )
 }

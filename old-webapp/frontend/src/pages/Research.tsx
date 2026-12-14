@@ -265,7 +265,10 @@ export default function Research() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <ChartLineUp size={18} className="text-accent" weight="duotone" aria-hidden="true" />
-                    <h2 className="font-semibold">Per-Combo Breakdown (Base3 + RMZ)</h2>
+                    <div>
+                      <h2 className="font-semibold">Per-Combo Breakdown (Executed Trades)</h2>
+                      <p className="text-[11px] text-dim">Reflects trades executed under 1x cash &amp; max-2/sector constraints (Iter 10: 125 of 126 WF signals taken).</p>
+                    </div>
                   </div>
                   <Segmented
                     value={comboIter}
@@ -443,7 +446,7 @@ export default function Research() {
               <div className="flex flex-col justify-between rounded-2xl glass p-5 lg:col-span-6">
                 <div>
                   <h2 className="font-semibold">Calibration Quintiles (OOS p̂)</h2>
-                  <p className="mt-1 text-xs text-dim">Higher predicted probability corresponds monotonically to higher realized Net R.</p>
+                  <p className="mt-1 text-xs text-dim">Out-of-sample predicted win probability (p̂) vs realized win rate and average Net R across quintiles.</p>
                   <div className="mt-3 overflow-x-auto">
                     <table className="w-full text-sm">
                       <caption className="sr-only">Predicted vs actual win rate and Net R across calibration quintiles</caption>

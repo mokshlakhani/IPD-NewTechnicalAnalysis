@@ -144,12 +144,15 @@ export interface Setup {
   bns_jump_ratio_20?: number
   vrp_z?: number
   macro_stress_score?: number
-  htf_proximal: number
-  htf_distal: number
+  has_htf?: boolean
+  htf_proximal: number | null
+  htf_distal: number | null
   ltf_proximal: number
   ltf_distal: number
-  htf_formed_at: string
+  htf_formed_at: string | null
   ltf_formed_at: string
+  htf_base_start?: string | null
+  ltf_base_start?: string | null
   as_of: string
   insight: Insight | null
 }
@@ -389,11 +392,14 @@ interface RawScanSetup {
   macro_stress_score?: number
   formed_at: string
   ltf_formed_at?: string
-  htf_formed_at?: string
+  htf_formed_at?: string | null
+  ltf_base_start?: string | null
+  htf_base_start?: string | null
+  has_htf?: boolean
   ltf_proximal?: number
   ltf_distal?: number
-  htf_proximal?: number
-  htf_distal?: number
+  htf_proximal?: number | null
+  htf_distal?: number | null
   as_of?: string
   insight?: Insight | null
 }
@@ -401,6 +407,7 @@ interface RawScanSetup {
 function normalizeSetup(raw: RawScanSetup): Setup {
   const ticker = raw.ticker.replace(/\.NS$/i, '')
   const distPct = raw.dist_pct ?? (raw.last_close > 0 ? ((raw.entry_price - raw.last_close) / raw.last_close) * 100 : 0)
+  const hasHtf = raw.has_htf ?? (raw.combo !== 'RMZ' && raw.htf_proximal != null && raw.htf_distal != null)
   return {
     ticker,
     strategy: raw.combo,
@@ -432,12 +439,15 @@ function normalizeSetup(raw: RawScanSetup): Setup {
     bns_jump_ratio_20: raw.bns_jump_ratio_20,
     vrp_z: raw.vrp_z,
     macro_stress_score: raw.macro_stress_score,
-    htf_proximal: raw.htf_proximal ?? raw.entry_price,
-    htf_distal: raw.htf_distal ?? raw.stop,
+    has_htf: hasHtf,
+    htf_proximal: hasHtf ? (raw.htf_proximal ?? null) : null,
+    htf_distal: hasHtf ? (raw.htf_distal ?? null) : null,
     ltf_proximal: raw.ltf_proximal ?? raw.entry_price,
     ltf_distal: raw.ltf_distal ?? raw.stop,
-    htf_formed_at: raw.htf_formed_at ?? raw.formed_at,
+    htf_formed_at: hasHtf ? (raw.htf_formed_at ?? null) : null,
     ltf_formed_at: raw.ltf_formed_at ?? raw.formed_at,
+    htf_base_start: hasHtf ? (raw.htf_base_start ?? raw.htf_formed_at ?? null) : null,
+    ltf_base_start: raw.ltf_base_start ?? raw.ltf_formed_at ?? raw.formed_at,
     as_of: raw.as_of ?? raw.formed_at,
     insight: raw.insight ?? null,
   }
@@ -483,9 +493,13 @@ export const COMBO_LABEL: Record<ComboKey, string> = {
 
 /** Naive exchange-time string -> UTC seconds, the same encoding the chart uses for candle times. */
 export const toChartTime = (s: string | null | undefined): number | null => {
-  if (!s || s === 'nan') return null
-  const [d, t = '00:00'] = s.split(' ')
+  if (!s) return null
+  const trimmed = s.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'nan' || trimmed.toLowerCase() === 'none') return null
+  const [d, t = '00:00'] = trimmed.split(/[ T]/)
   const [y, m, dd] = d.split('-').map(Number)
   const [h, mi] = t.split(':').map(Number)
-  return Number.isFinite(y) ? Date.UTC(y, m - 1, dd, h || 0, mi || 0) / 1000 : null
+  return Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(dd)
+    ? Date.UTC(y, m - 1, dd, Number.isFinite(h) ? h : 0, Number.isFinite(mi) ? mi : 0) / 1000
+    : null
 }

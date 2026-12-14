@@ -64,7 +64,7 @@ export default function IndependentAuditPanel({ audit }: { audit: IndependentAud
       </div>
 
       <div tabIndex={0} role="region" aria-label="Independent audit metrics table" className="mt-3 overflow-x-auto">
-        <table className="w-full min-w-[760px] text-sm">
+        <table className="w-full min-w-[660px] text-xs sm:text-sm">
           <thead className="text-left text-xs text-dim">
             <tr>
               <th className="py-2 pr-2 font-medium">Frozen Engine</th>
@@ -81,20 +81,20 @@ export default function IndependentAuditPanel({ audit }: { audit: IndependentAud
           <tbody className="divide-y divide-line/60">
             {rows.map(({ label, m }) => (
               <tr key={label}>
-                <td className="py-2 pr-2 font-medium">{label}</td>
-                <td className="num py-2 pr-2 text-right">{m.taken}</td>
-                <td className="num py-2 pr-2 text-right">{m.win_pct.toFixed(2)}%</td>
-                <td className={`num py-2 pr-2 text-right ${m.mean_r_net >= 0 ? 'text-accent' : 'text-loss'}`}>
+                <td className="whitespace-nowrap py-2 pr-2 font-medium">{label}</td>
+                <td className="num whitespace-nowrap py-2 pr-2 text-right">{m.taken}</td>
+                <td className="num whitespace-nowrap py-2 pr-2 text-right">{m.win_pct.toFixed(2)}%</td>
+                <td className={`num whitespace-nowrap py-2 pr-2 text-right ${m.mean_r_net >= 0 ? 'text-accent' : 'text-loss'}`}>
                   {m.mean_r_net >= 0 ? '+' : ''}
                   {m.mean_r_net.toFixed(4)}
                 </td>
-                <td className={`num py-2 pr-2 text-right ${m.sum_rs_net >= 0 ? 'text-accent' : 'text-loss'}`}>
+                <td className={`num whitespace-nowrap py-2 pr-2 text-right ${m.sum_rs_net >= 0 ? 'text-accent' : 'text-loss'}`}>
                   {m.sum_rs_net >= 0 ? '+' : '-'}Rs {inr(Math.abs(Math.round(m.sum_rs_net)))}
                 </td>
-                <td className="num py-2 pr-2 text-right">{m.mtm_sharpe.toFixed(3)}</td>
-                <td className="num py-2 pr-2 text-right">{m.mtm_max_dd_pct.toFixed(2)}%</td>
-                <td className="num py-2 pr-2 text-right">{m.mtm_calmar.toFixed(3)}</td>
-                <td className="num py-2 text-right">{m.mtm_dsr.toFixed(4)}</td>
+                <td className="num whitespace-nowrap py-2 pr-2 text-right">{m.mtm_sharpe.toFixed(3)}</td>
+                <td className="num whitespace-nowrap py-2 pr-2 text-right">{m.mtm_max_dd_pct.toFixed(2)}%</td>
+                <td className="num whitespace-nowrap py-2 pr-2 text-right">{m.mtm_calmar.toFixed(3)}</td>
+                <td className="num whitespace-nowrap py-2 text-right">{m.mtm_dsr.toFixed(4)}</td>
               </tr>
             ))}
           </tbody>

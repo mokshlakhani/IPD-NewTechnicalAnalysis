@@ -23,6 +23,7 @@ export interface Candle {
 
 export interface ApiZone {
   role: 'ltf' | 'htf'
+  tf?: string
   type: 'demand' | 'supply'
   proximal: number
   distal: number
@@ -30,6 +31,7 @@ export interface ApiZone {
   base_start: string
   tested_at: string | null
   fresh: boolean
+  is_entry?: boolean
   strength: number
   yz_impulse_z: number | null
   yz_coil_ratio: number | null
@@ -55,15 +57,21 @@ export interface TradeRow {
   sector?: string
   type?: string
   entry_time?: string
+  fill_time?: string | null
+  exit_time?: string | null
   entry_price?: number
+  fill_price?: number | null
   stop?: number
   target?: number
+  exit_price?: number | null
+  exit_detail?: string | null
   rr_target?: number
   outcome?: string
   r?: number
   r_net?: number
   r_gross?: number
   rs_net?: number
+  sim_rs_net?: number | null
   split?: string
   year?: number
   htf_formed_at?: string | null
@@ -126,7 +134,7 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return res.json() as Promise<T>
 }
 
-const DAYS: Record<Interval, number> = { '15m': 20, '60m': 90, '2h': 180, '1d': 500 }
+const DAYS: Record<Interval, number> = { '15m': 25, '60m': 90, '2h': 180, '1d': 500 }
 
 interface CandleApiResponse {
   symbol: string
@@ -139,16 +147,33 @@ interface CandleApiResponse {
   htf_zones?: ApiZone[]
 }
 
+export interface CandleFetchOpts {
+  combo?: string
+  entryTime?: string
+  exitTime?: string
+  ltfFormedAt?: string
+  htfFormedAt?: string
+  tradeType?: 'demand' | 'supply'
+  entryPrice?: number
+  stop?: number
+}
+
 export async function fetchCandles(
   symbol: string,
   interval: Interval,
   signal?: AbortSignal,
-  opts?: { combo?: string; entryTime?: string },
+  opts?: CandleFetchOpts,
 ): Promise<CandleResult> {
   try {
     const q = new URLSearchParams({ symbol, interval, days: String(DAYS[interval]) })
     if (opts?.combo) q.set('combo', opts.combo)
     if (opts?.entryTime) q.set('entry_time', opts.entryTime)
+    if (opts?.exitTime) q.set('exit_time', opts.exitTime)
+    if (opts?.ltfFormedAt) q.set('ltf_formed_at', opts.ltfFormedAt)
+    if (opts?.htfFormedAt) q.set('htf_formed_at', opts.htfFormedAt)
+    if (opts?.tradeType) q.set('trade_type', opts.tradeType)
+    if (opts?.entryPrice != null) q.set('entry_price', String(opts.entryPrice))
+    if (opts?.stop != null) q.set('stop', String(opts.stop))
     const data = await getJson<CandleApiResponse>(`/api/candles?${q}`, signal)
     if (!data.candles.length) throw new Error('Engine returned no cached bars for this range.')
     return {

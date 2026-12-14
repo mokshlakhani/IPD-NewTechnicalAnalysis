@@ -11,7 +11,13 @@ const ITERS: { id: IterId; label: string }[] = [
   { id: 'iter0', label: 'Iter 0' },
 ]
 
-export default function TradesTable({ onPickTrade }: { onPickTrade?: (row: TradeRow) => void }) {
+export default function TradesTable({
+  selectedTrade,
+  onPickTrade,
+}: {
+  selectedTrade?: TradeRow | null
+  onPickTrade?: (row: TradeRow) => void
+}) {
   const [combo, setCombo] = useState<(typeof COMBOS)[number]>('all')
   const [iter, setIter] = useState<IterId>('iter10')
   const [loaded, setLoaded] = useState<TradesResult | null>(null)
@@ -71,10 +77,17 @@ export default function TradesTable({ onPickTrade }: { onPickTrade?: (row: Trade
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line/60">
-                  {data.rows.map((r, i) => (
+                  {data.rows.map((r, i) => {
+                    const isSelected =
+                      Boolean(selectedTrade) &&
+                      selectedTrade?.ticker === r.ticker &&
+                      selectedTrade?.combo === r.combo &&
+                      selectedTrade?.entry_time === r.entry_time
+                    return (
                     <tr
                       key={`${r.ticker}-${r.combo}-${r.entry_time}-${i}`}
                       tabIndex={onPickTrade ? 0 : undefined}
+                      aria-selected={onPickTrade ? isSelected : undefined}
                       onClick={() => onPickTrade?.(r)}
                       onKeyDown={(e) => {
                         if (onPickTrade && (e.key === 'Enter' || e.key === ' ')) {
@@ -82,7 +95,11 @@ export default function TradesTable({ onPickTrade }: { onPickTrade?: (row: Trade
                           onPickTrade(r)
                         }
                       }}
-                      className={onPickTrade ? 'cursor-pointer transition-colors duration-150 hover:bg-white/[0.04]' : ''}
+                      className={
+                        onPickTrade
+                          ? `cursor-pointer transition-colors duration-150 hover:bg-white/[0.04] ${isSelected ? 'bg-accent/10' : ''}`
+                          : ''
+                      }
                     >
                       <td className="py-2 pr-3 font-medium">{r.ticker?.replace('.NS', '')}</td>
                       <td className="py-2 pr-3 text-xs text-dim">{r.combo}</td>
@@ -101,7 +118,8 @@ export default function TradesTable({ onPickTrade }: { onPickTrade?: (row: Trade
                         {r.rs_net != null ? `${r.rs_net >= 0 ? '+' : '-'}${inr(Math.abs(Math.round(r.rs_net)))}` : ''}
                       </td>
                     </tr>
-                  ))}
+                    )
+                  })}
                 </tbody>
               </table>
             </div>

@@ -83,15 +83,15 @@ export default function Baselines() {
       />
 
       <div tabIndex={0} role="region" aria-label="Performance by strategy combo" className="mt-3 overflow-x-auto">
-        <table className="w-full min-w-[320px] text-sm">
+        <table className="w-full text-xs">
           <caption className="sr-only">Backtest results by strategy combo</caption>
-          <thead className="text-left text-xs text-dim">
+          <thead className="text-left text-[11px] text-dim">
             <tr>
-              <th className="py-2 pr-2 font-medium">Sleeve</th>
-              <th className="py-2 pr-2 text-right font-medium">Trades</th>
-              <th className="py-2 pr-2 text-right font-medium">Win rate</th>
-              <th className="py-2 pr-2 text-right font-medium">Net R</th>
-              <th className="py-2 text-right font-medium">Net P&amp;L</th>
+              <th className="py-1.5 pr-1.5 font-medium">Sleeve</th>
+              <th className="py-1.5 pr-1.5 text-right font-medium">n</th>
+              <th className="py-1.5 pr-1.5 text-right font-medium">Win%</th>
+              <th className="py-1.5 pr-1.5 text-right font-medium">Net R</th>
+              <th className="py-1.5 text-right font-medium">Net P&amp;L</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line/60">
@@ -99,33 +99,35 @@ export default function Baselines() {
               const avgR = r.net_r ?? 0
               return (
                 <tr key={r.combo}>
-                  <td className="py-2.5 pr-2">
-                    <div className="font-medium">{r.combo}</div>
-                    <div className="whitespace-nowrap text-xs text-dim">{COMBO_LABEL[r.combo as ComboKey]}</div>
+                  <td className="py-2 pr-1.5">
+                    <div className="font-medium text-fg">{r.combo}</div>
+                    <div className="max-w-[92px] truncate text-[10px] text-dim" title={COMBO_LABEL[r.combo as ComboKey]}>
+                      {COMBO_LABEL[r.combo as ComboKey]}
+                    </div>
                   </td>
-                  <td className="num whitespace-nowrap py-2.5 pr-2 text-right">
+                  <td className="num whitespace-nowrap py-2 pr-1.5 text-right">
                     <span className="inline-flex items-center justify-end gap-1">
                       {r.n < 30 && (
-                        <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-dim" title="Sample under 30 trades">
+                        <span className="rounded-full bg-muted px-1 py-0.5 text-[9px] text-dim" title="Sample under 30 trades">
                           &lt;30
                         </span>
                       )}
                       <span>{r.n}</span>
                     </span>
                   </td>
-                  <td className="num whitespace-nowrap py-2.5 pr-2 text-right">
+                  <td className="num whitespace-nowrap py-2 pr-1.5 text-right">
                     {r.win_pct.toFixed(1)}%
                     {r.ci_lo != null && r.ci_hi != null && (
-                      <div className="text-xs text-dim">
+                      <div className="text-[10px] text-dim">
                         [{r.ci_lo}–{r.ci_hi}]
                       </div>
                     )}
                   </td>
-                  <td className={`num whitespace-nowrap py-2.5 pr-2 text-right ${avgR >= 0 ? 'text-accent' : 'text-loss'}`}>
+                  <td className={`num whitespace-nowrap py-2 pr-1.5 text-right ${avgR >= 0 ? 'text-accent' : 'text-loss'}`}>
                     {avgR >= 0 ? '+' : ''}
-                    {avgR.toFixed(3)}
+                    {avgR.toFixed(2)}
                   </td>
-                  <td className={`num whitespace-nowrap py-2.5 text-right ${r.net_rs >= 0 ? 'text-accent' : 'text-loss'}`}>
+                  <td className={`num whitespace-nowrap py-2 text-right font-medium ${r.net_rs >= 0 ? 'text-accent' : 'text-loss'}`}>
                     {r.net_rs >= 0 ? '+' : '-'}
                     {inr(Math.abs(Math.round(r.net_rs)))}
                   </td>

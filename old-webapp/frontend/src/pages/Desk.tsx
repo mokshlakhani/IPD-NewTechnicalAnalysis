@@ -3,16 +3,27 @@ import { MagnifyingGlass, WarningCircle } from '@phosphor-icons/react'
 import gsap from 'gsap'
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import Baselines from '../components/Baselines'
-import CandleChart, { type Level, type Zone } from '../components/CandleChart'
+import CandleChart, { type ChartMarker, type Level, type Zone } from '../components/CandleChart'
 import LiveSetups from '../components/LiveSetups'
 import MLInsights from '../components/MLInsights'
 import Nav from '../components/Nav'
 import Segmented from '../components/Segmented'
 import TradeCalculator from '../components/TradeCalculator'
 import TradesTable from '../components/TradesTable'
-import { FALLBACK_SYMBOLS, SymbolError, fetchCandles, searchSymbols, type CandleResult, type Interval, type SymbolHit, type TradeRow } from '../lib/api'
+import {
+  FALLBACK_SYMBOLS,
+  SymbolError,
+  fetchCandles,
+  searchSymbols,
+  type ApiZone,
+  type CandleFetchOpts,
+  type CandleResult,
+  type Interval,
+  type SymbolHit,
+  type TradeRow,
+} from '../lib/api'
 import { loadResearch, toChartTime, type LatestMacro, type Setup } from '../lib/research'
-import { parseNum, type ZoneType } from '../lib/sizing'
+import { inr, parseNum, type ZoneType } from '../lib/sizing'
 
 const INTERVALS: { id: Interval; label: string }[] = [
   { id: '15m', label: '15m' },
@@ -23,22 +34,49 @@ const INTERVALS: { id: Interval; label: string }[] = [
 
 const COMBO_TO_INTERVAL: Record<string, Interval> = {
   DIT15: '15m',
+  DIT60: '60m',
   WIT: '2h',
   MIT: '1d',
   RMZ: '1d',
 }
 
+const COMBO_TF: Record<string, { ltf: string; htf: string | null }> = {
+  DIT15: { ltf: '15m', htf: 'Daily' },
+  DIT60: { ltf: '60m', htf: 'Daily' },
+  WIT: { ltf: '2h', htf: 'Weekly' },
+  MIT: { ltf: 'Daily', htf: 'Monthly' },
+  RMZ: { ltf: 'Daily', htf: null },
+}
+
 const round2 = (n: number) => (Math.round(n * 100) / 100).toString()
+const fmtPrice = (n: number) => n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+function nearestZoneToPrice(zones: ApiZone[], price: number): ApiZone | null {
+  if (!zones.length || !(price > 0)) return null
+  const fresh = zones.filter((z) => z.fresh)
+  const pool = fresh.length ? fresh : zones
+  let best = pool[0]
+  let bestDist = Math.abs(best.proximal - price) / price
+  for (const z of pool) {
+    const d = Math.abs(z.proximal - price) / price
+    if (d < bestDist) {
+      best = z
+      bestDist = d
+    }
+  }
+  return best
+}
 
 export default function Desk() {
   const root = useRef<HTMLDivElement>(null)
+  const chartSectionRef = useRef<HTMLElement>(null)
   const [symbol, setSymbol] = useState('RELIANCE')
   const [query, setQuery] = useState('RELIANCE')
   const [hits, setHits] = useState<SymbolHit[]>(FALLBACK_SYMBOLS)
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(-1)
   const [interval, setIntervalId] = useState<Interval>('15m')
-  const [entryTime, setEntryTime] = useState<string | null>(null)
+  const [selectedTrade, setSelectedTrade] = useState<TradeRow | null>(null)
   const [result, setResult] = useState<CandleResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -67,12 +105,34 @@ export default function Desk() {
     { scope: root },
   )
 
-  // Candles: reload on symbol, interval, activeCombo, or inspected entryTime change.
+  const scrollToChart = () => {
+    const el = chartSectionRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    if (rect.top < 0 || rect.top > window.innerHeight * 0.45) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }
+
+  // Candles: reload on symbol, interval, activeCombo, or inspected trade change.
   useEffect(() => {
     const ac = new AbortController()
     setLoading(true)
     setError(null)
-    fetchCandles(symbol, interval, ac.signal, entryTime || activeCombo ? { entryTime: entryTime ?? undefined, combo: activeCombo } : undefined)
+    let opts: CandleFetchOpts | undefined
+    if (selectedTrade || activeCombo) {
+      opts = {
+        combo: activeCombo,
+        entryTime: selectedTrade?.entry_time ?? undefined,
+        exitTime: selectedTrade?.exit_time ?? undefined,
+        ltfFormedAt: selectedTrade?.ltf_formed_at ?? undefined,
+        htfFormedAt: selectedTrade?.htf_formed_at ?? undefined,
+        tradeType: selectedTrade?.type === 'supply' ? 'supply' : selectedTrade?.type === 'demand' ? 'demand' : undefined,
+        entryPrice: selectedTrade?.entry_price ?? undefined,
+        stop: selectedTrade?.stop ?? undefined,
+      }
+    }
+    fetchCandles(symbol, interval, ac.signal, opts)
       .then((r) => {
         setResult(r)
         setLoading(false)
@@ -86,9 +146,9 @@ export default function Desk() {
         }
       })
     return () => ac.abort()
-  }, [symbol, interval, entryTime, activeCombo])
+  }, [symbol, interval, selectedTrade, activeCombo])
 
-  // A different symbol means different prices: levels restart from its last price once. Changing the interval keeps them.
+  // A different symbol means different prices: levels restart unless pinned to a setup/trade.
   useEffect(() => {
     needsLevels.current = !pinned.current
     pinned.current = false
@@ -116,8 +176,15 @@ export default function Desk() {
   const last = result?.candles.at(-1)?.close ?? null
 
   const resetLevels = useCallback(
-    (t: ZoneType) => {
+    (t: ZoneType, anchorZones?: ApiZone[]) => {
       if (last === null) return
+      const matching = (anchorZones ?? []).filter((z) => z.type === t)
+      const picked = nearestZoneToPrice(matching, last)
+      if (picked && Math.abs(picked.proximal - picked.distal) > 0) {
+        setEntry(round2(picked.proximal))
+        setStop(round2(picked.distal))
+        return
+      }
       setEntry(round2(last))
       setStop(round2(t === 'demand' ? last * 0.99 : last * 1.01))
     },
@@ -125,12 +192,21 @@ export default function Desk() {
   )
 
   useEffect(() => {
-    if (last !== null && needsLevels.current) {
-      needsLevels.current = false
+    if (!result || last === null || !needsLevels.current) return
+    needsLevels.current = false
+    const nearest = nearestZoneToPrice(result.ltf_zones ?? [], last)
+    if (nearest && Math.abs(nearest.proximal - nearest.distal) > 0) {
+      setType(nearest.type)
+      setEntry(round2(nearest.proximal))
+      setStop(round2(nearest.distal))
+    } else {
       resetLevels(type)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [last])
+  }, [result])
+
+  const activeTrade = selectedTrade && selectedTrade.ticker?.replace(/\.NS$/i, '') === symbol ? selectedTrade : null
+  const activeSetup = setup && setup.ticker === symbol ? setup : null
 
   const levels: Level[] = useMemo(() => {
     const e = parseNum(entry)
@@ -138,18 +214,98 @@ export default function Desk() {
     if (!(e > 0) || !(s > 0)) return []
     const risk = Math.abs(e - s)
     const valid = type === 'demand' ? s < e : s > e
-    const target = e + (type === 'demand' ? rr : -rr) * risk
-    if (!valid || target <= 0) return []
-    return [
-      { price: target, title: 'Target', color: '#34d399' },
-      { price: e, title: 'Entry', color: '#e6ebf2' },
-      { price: s, title: 'Stop', color: '#fb7185' },
+    if (!valid) return []
+
+    // Use exact target from trade/setup when values haven't been manually altered (eliminates 0.01 rounding mismatch)
+    let target = e + (type === 'demand' ? rr : -rr) * risk
+    if (
+      activeTrade &&
+      activeTrade.target != null &&
+      activeTrade.entry_price != null &&
+      activeTrade.stop != null &&
+      Math.abs(e - activeTrade.entry_price) < 0.02 &&
+      Math.abs(s - activeTrade.stop) < 0.02
+    ) {
+      target = activeTrade.target
+    } else if (
+      activeSetup &&
+      activeSetup.target > 0 &&
+      Math.abs(e - activeSetup.entry) < 0.02 &&
+      Math.abs(s - activeSetup.stop) < 0.02
+    ) {
+      target = activeSetup.target
+    }
+    if (!(target > 0)) return []
+
+    const out: Level[] = [
+      { price: target, title: 'Target', color: '#34d399', lineStyle: 'dashed', lineWidth: 1 },
+      { price: e, title: 'Entry', color: '#f1f5f9', lineStyle: 'solid', lineWidth: 1 },
+      { price: s, title: 'Stop', color: '#fb7185', lineStyle: 'dashed', lineWidth: 1 },
     ]
-  }, [entry, stop, type, rr])
+
+    // When a historical trade exited at a scale-out/BE price distinct from Target & Stop, show an explicit Exit line
+    if (activeTrade?.exit_price != null && activeTrade.exit_price > 0) {
+      const ep = activeTrade.exit_price
+      const nearTarget = Math.abs(ep - target) / Math.max(1e-6, target) < 0.0015
+      const nearStop = Math.abs(ep - s) / Math.max(1e-6, s) < 0.0015
+      if (!nearTarget && !nearStop) {
+        const isWin = activeTrade.outcome?.toLowerCase() === 'win'
+        out.push({
+          price: ep,
+          title: isWin ? 'Exit (Win)' : 'Exit (Loss)',
+          color: isWin ? '#38bdf8' : '#fbbf24',
+          lineStyle: 'dotted',
+          lineWidth: 2,
+        })
+      }
+    }
+    return out
+  }, [entry, stop, type, rr, activeTrade, activeSetup])
+
+  const markers: ChartMarker[] = useMemo(() => {
+    if (!activeTrade) return []
+    const isDem = activeTrade.type !== 'supply'
+    const entryTs = toChartTime(activeTrade.fill_time ?? activeTrade.entry_time)
+    const exitTs = toChartTime(activeTrade.exit_time)
+    const entryPx = activeTrade.fill_price ?? activeTrade.entry_price
+    const exitPx = activeTrade.exit_price
+    const isWin = activeTrade.outcome?.toLowerCase() === 'win'
+    const rText =
+      activeTrade.r_net != null
+        ? `${activeTrade.r_net >= 0 ? '+' : ''}${activeTrade.r_net.toFixed(2)}R`
+        : ''
+
+    const out: ChartMarker[] = []
+    if (entryTs !== null) {
+      out.push({
+        time: entryTs,
+        position: isDem ? 'belowBar' : 'aboveBar',
+        shape: isDem ? 'arrowUp' : 'arrowDown',
+        color: isDem ? '#34d399' : '#fb7185',
+        text: `ENTRY${entryPx != null ? ` ₹${fmtPrice(entryPx)}` : ''}`,
+        size: 1.4,
+      })
+    }
+    if (exitTs !== null) {
+      // Place Exit opposite to Entry when on the same bar or for visual clarity
+      const exitPos = isDem ? 'aboveBar' : 'belowBar'
+      const labelPrefix = isWin ? 'EXIT WIN' : 'EXIT STOP'
+      const pxSuffix = exitPx != null ? ` · ₹${fmtPrice(exitPx)}` : ''
+      out.push({
+        time: exitTs,
+        position: exitPos,
+        shape: 'circle',
+        color: isWin ? '#34d399' : '#fb7185',
+        text: `${labelPrefix}${rText ? ` ${rText}` : ''}${pxSuffix}`,
+        size: 1.35,
+      })
+    }
+    return out
+  }, [activeTrade])
 
   const pickSetup = (s: Setup) => {
     setSetup(s)
-    setEntryTime(null)
+    setSelectedTrade(null)
     setActiveCombo(s.strategy)
     pinned.current = s.ticker !== symbol
     needsLevels.current = false
@@ -160,72 +316,108 @@ export default function Desk() {
     setEntry(round2(s.entry))
     setStop(round2(s.stop))
     setRr(s.rr_target || 2)
+    scrollToChart()
   }
 
   const pickTrade = (row: TradeRow) => {
     if (!row.ticker) return
     const sym = row.ticker.replace(/\.NS$/i, '')
     setSetup(null)
+    setSelectedTrade(row)
     pinned.current = sym !== symbol
     needsLevels.current = false
     const comboKey = (row.combo ?? '').toUpperCase()
     setActiveCombo(comboKey || undefined)
     if (COMBO_TO_INTERVAL[comboKey]) setIntervalId(COMBO_TO_INTERVAL[comboKey])
-    setEntryTime(row.entry_time ?? null)
     setSymbol(sym)
     setQuery(sym)
     setType(row.type === 'supply' ? 'supply' : 'demand')
     if (row.entry_price != null) setEntry(round2(row.entry_price))
     if (row.stop != null) setStop(round2(row.stop))
     setRr(row.rr_target ?? 2)
+    scrollToChart()
   }
 
   const zones: Zone[] = useMemo(() => {
-    if (setup && setup.ticker === symbol) {
-      return [
-        {
-          label: 'HTF zone',
-          top: Math.max(setup.htf_proximal, setup.htf_distal),
-          bottom: Math.min(setup.htf_proximal, setup.htf_distal),
-          from: toChartTime(setup.htf_formed_at),
-          kind: setup.type,
+    if (activeSetup) {
+      const tfInfo = COMBO_TF[activeSetup.strategy] ?? { ltf: interval, htf: null }
+      const sideLabel = activeSetup.type === 'demand' ? 'Demand' : 'Supply'
+      const out: Zone[] = []
+      if (activeSetup.has_htf && activeSetup.htf_proximal != null && activeSetup.htf_distal != null) {
+        out.push({
+          label: `HTF ${sideLabel}${tfInfo.htf ? ` (${tfInfo.htf})` : ''}`,
+          top: Math.max(activeSetup.htf_proximal, activeSetup.htf_distal),
+          bottom: Math.min(activeSetup.htf_proximal, activeSetup.htf_distal),
+          from: toChartTime(activeSetup.htf_base_start ?? activeSetup.htf_formed_at),
+          kind: activeSetup.type,
           strong: false,
-        },
-        {
-          label: 'LTF zone',
-          top: Math.max(setup.ltf_proximal, setup.ltf_distal),
-          bottom: Math.min(setup.ltf_proximal, setup.ltf_distal),
-          from: toChartTime(setup.ltf_formed_at),
-          kind: setup.type,
-          strong: true,
-        },
-      ]
+          isEntry: false,
+          fresh: true,
+        })
+      }
+      out.push({
+        label: `Entry · ${sideLabel} (${tfInfo.ltf})`,
+        top: Math.max(activeSetup.ltf_proximal, activeSetup.ltf_distal),
+        bottom: Math.min(activeSetup.ltf_proximal, activeSetup.ltf_distal),
+        from: toChartTime(activeSetup.ltf_base_start ?? activeSetup.ltf_formed_at),
+        kind: activeSetup.type,
+        strong: true,
+        isEntry: true,
+        fresh: true,
+      })
+      return out
     }
     if (!result) return []
-    const htf = (result.htf_zones ?? []).map((z) => ({
-      label: 'HTF zone',
-      top: Math.max(z.proximal, z.distal),
-      bottom: Math.min(z.proximal, z.distal),
-      from: toChartTime(z.formed_at),
-      kind: z.type,
-      strong: false,
-    }))
-    const ltf = (result.ltf_zones ?? []).map((z) => ({
-      label: 'LTF zone',
-      top: Math.max(z.proximal, z.distal),
-      bottom: Math.min(z.proximal, z.distal),
-      from: toChartTime(z.formed_at),
-      kind: z.type,
-      strong: true,
-    }))
+
+    const calcEntry = parseNum(entry)
+    const calcStop = parseNum(stop)
+
+    const htf: Zone[] = (result.htf_zones ?? []).map((z) => {
+      const sideLabel = z.type === 'demand' ? 'Demand' : 'Supply'
+      const tfPart = z.tf ? ` (${z.tf})` : ''
+      return {
+        label: `HTF ${sideLabel}${tfPart}`,
+        top: Math.max(z.proximal, z.distal),
+        bottom: Math.min(z.proximal, z.distal),
+        from: toChartTime(z.base_start || z.formed_at),
+        kind: z.type,
+        strong: false,
+        isEntry: false,
+        fresh: z.fresh,
+      }
+    })
+
+    const ltf: Zone[] = (result.ltf_zones ?? []).map((z) => {
+      const sideLabel = z.type === 'demand' ? 'Demand' : 'Supply'
+      const tfPart = z.tf ? ` (${z.tf})` : ''
+      const matchesCalc =
+        !activeTrade &&
+        calcEntry > 0 &&
+        calcStop > 0 &&
+        Math.abs(z.proximal - calcEntry) / calcEntry < 0.002 &&
+        Math.abs(z.distal - calcStop) / calcStop < 0.002
+      const isEntry = Boolean(z.is_entry) || matchesCalc
+      const testedTag = !z.fresh && !isEntry ? ' · tested' : ''
+      return {
+        label: isEntry ? `Entry · ${sideLabel}${tfPart}` : `${sideLabel} Zone${tfPart}${testedTag}`,
+        top: Math.max(z.proximal, z.distal),
+        bottom: Math.min(z.proximal, z.distal),
+        from: toChartTime(z.base_start || z.formed_at),
+        kind: z.type,
+        strong: true,
+        isEntry,
+        fresh: z.fresh,
+      }
+    })
     return [...htf, ...ltf]
-  }, [setup, symbol, result])
+  }, [activeSetup, activeTrade, result, interval, entry, stop])
 
   const choose = (s: string) => {
     setSetup(null)
-    setEntryTime(null)
+    setSelectedTrade(null)
     setActiveCombo(undefined)
     setRr(2)
+    needsLevels.current = true
     setSymbol(s)
     setQuery(s)
     setOpen(false)
@@ -248,6 +440,7 @@ export default function Desk() {
   }
 
   const listOpen = open && query.trim().length >= 0 && (hits.length > 0 || query.trim().length > 0)
+  const fitZones = Boolean(activeSetup || activeTrade)
 
   return (
     <div ref={root} className="min-h-dvh">
@@ -267,8 +460,8 @@ export default function Desk() {
           </div>
         )}
         <div className="min-w-0 space-y-4">
-          <section className="panel glass rounded-2xl p-4 sm:p-5" aria-label="Price chart">
-            <div className="mb-4 flex flex-wrap items-center gap-3">
+          <section ref={chartSectionRef} className="panel glass scroll-mt-20 rounded-2xl p-4 sm:p-5" aria-label="Price chart">
+            <div className="mb-3 flex flex-wrap items-center gap-3">
               <div className="relative">
                 <form
                   onSubmit={(e) => {
@@ -320,7 +513,12 @@ export default function Desk() {
                         className={`flex cursor-pointer items-baseline justify-between gap-3 rounded-md px-3 py-2 text-sm transition-colors duration-150 ${i === active ? 'bg-white/[0.09]' : ''}`}
                       >
                         <span className="num">{h.symbol}</span>
-                        <span className="truncate text-xs text-dim">{h.name !== h.symbol ? h.name : ''}</span>
+                        {h.name !== h.symbol && (
+                          <>
+                            <span className="sr-only"> — </span>
+                            <span className="truncate text-xs text-dim">{h.name}</span>
+                          </>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -331,44 +529,109 @@ export default function Desk() {
                 label="Interval"
                 value={interval}
                 onChange={(next) => {
-                  setEntryTime(null)
+                  setSelectedTrade(null)
+                  setSetup(null)
                   setActiveCombo(undefined)
+                  needsLevels.current = true
                   setIntervalId(next)
                 }}
                 options={INTERVALS}
               />
 
               <div className="ml-auto flex items-center gap-3 text-sm">
-                {last !== null && <span className="num text-lg">{last.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>}
+                {last !== null && (
+                  <div className="text-right">
+                    <span className="num text-lg">{fmtPrice(last)}</span>
+                    {activeTrade && <span className="ml-1.5 text-[11px] text-dim">window close</span>}
+                  </div>
+                )}
                 {result && (
                   <span
                     className="rounded-full bg-accent/15 px-2.5 py-1 text-xs text-accent"
                     title={result.as_of ? `Cached up to ${result.as_of}` : undefined}
                   >
-                    Cached NSE
+                    Cached NSE{result.as_of ? ` · ${result.as_of.slice(0, 10)}` : ''}
                   </span>
                 )}
               </div>
             </div>
 
-            {entryTime && (
-              <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-line bg-bg px-3 py-2 text-xs text-dim">
-                <span>
-                  Inspecting historical trade · <span className="num text-fg">{symbol}</span> ({entryTime.slice(0, 16)})
-                </span>
+            {activeTrade && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-dim">
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-semibold uppercase ${
+                      activeTrade.outcome?.toLowerCase() === 'win'
+                        ? 'bg-accent/15 text-accent'
+                        : 'bg-loss/15 text-loss'
+                    }`}
+                  >
+                    {activeTrade.outcome ?? 'TRADE'}
+                  </span>
+                  <span className="font-medium text-fg">
+                    {symbol} · {activeTrade.combo} · <span className="capitalize">{activeTrade.type}</span>
+                  </span>
+                  <span className="num">
+                    Entry <strong className="text-fg">₹{activeTrade.entry_price != null ? fmtPrice(activeTrade.entry_price) : '–'}</strong> ({activeTrade.fill_time?.slice(0, 16) ?? activeTrade.entry_time?.slice(0, 16)})
+                  </span>
+                  {activeTrade.exit_time && (
+                    <span className="num">
+                      Exit <strong className={activeTrade.outcome?.toLowerCase() === 'win' ? 'text-accent' : 'text-loss'}>
+                        {activeTrade.exit_price != null ? `₹${fmtPrice(activeTrade.exit_price)}` : '–'}
+                      </strong> ({activeTrade.exit_time.slice(0, 16)})
+                    </span>
+                  )}
+                  {activeTrade.r_net != null && (
+                    <span className={`num font-medium ${activeTrade.r_net >= 0 ? 'text-accent' : 'text-loss'}`}>
+                      {activeTrade.r_net >= 0 ? '+' : ''}{activeTrade.r_net.toFixed(2)}R
+                      {activeTrade.rs_net != null && ` (${activeTrade.rs_net >= 0 ? '+' : '-'}Rs ${inr(Math.abs(Math.round(activeTrade.rs_net)))})`}
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => {
-                    setEntryTime(null)
+                    setSelectedTrade(null)
+                    setActiveCombo(undefined)
                     setRr(2)
                     needsLevels.current = true
                   }}
-                  className="rounded-md bg-white/[0.07] px-2 py-1 text-fg transition-colors duration-150 hover:bg-white/[0.12]"
+                  className="rounded-md bg-white/[0.07] px-2.5 py-1 text-fg transition-colors duration-150 hover:bg-white/[0.12]"
                 >
                   Return to latest
                 </button>
               </div>
             )}
+
+            <div className="mb-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-dim">
+              <span className="inline-flex items-center gap-1.5">
+                <i className="inline-block h-2.5 w-3 rounded-[2px] border border-accent bg-accent/25 border-l-2" aria-hidden="true" />
+                <span>Entry / Demand Zone</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <i className="inline-block h-2.5 w-3 rounded-[2px] border border-loss bg-loss/20 border-l-2" aria-hidden="true" />
+                <span>Supply Zone</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <i className="inline-block h-2.5 w-3 rounded-[2px] border border-dashed border-dim/70 bg-white/[0.04]" aria-hidden="true" />
+                <span>HTF Zone</span>
+              </span>
+              {activeTrade && (
+                <>
+                  <span className="inline-flex items-center gap-1 text-fg">
+                    <span aria-hidden="true">▲/▼</span>
+                    <span>Entry Point</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-fg">
+                    <span aria-hidden="true">●</span>
+                    <span>Exit Point</span>
+                  </span>
+                </>
+              )}
+              <span className="ml-auto num">
+                {zones.length > 0 ? `${zones.length} zone${zones.length > 1 ? 's' : ''} marked` : 'No zones in range'}
+              </span>
+            </div>
 
             <div className={`h-[420px] transition-opacity duration-300 sm:h-[480px] ${loading && result ? 'opacity-50' : ''}`} aria-busy={loading}>
               {error ? (
@@ -377,7 +640,7 @@ export default function Desk() {
                   <p className="max-w-[46ch] text-sm leading-relaxed text-dim">{error}</p>
                 </div>
               ) : result ? (
-                <CandleChart candles={result.candles} levels={levels} zones={zones} fitZones={Boolean(setup && setup.ticker === symbol)} />
+                <CandleChart candles={result.candles} levels={levels} zones={zones} markers={markers} fitZones={fitZones} />
               ) : (
                 <div className="flex h-full items-center justify-center text-sm text-dim">Loading…</div>
               )}
@@ -389,7 +652,7 @@ export default function Desk() {
           </div>
 
           <div className="panel">
-            <TradesTable onPickTrade={pickTrade} />
+            <TradesTable selectedTrade={selectedTrade} onPickTrade={pickTrade} />
           </div>
         </div>
 
@@ -403,13 +666,13 @@ export default function Desk() {
               lastPrice={last}
               onType={(t) => {
                 setType(t)
-                resetLevels(t)
+                resetLevels(t, result?.ltf_zones)
               }}
               onEntry={setEntry}
               onStop={setStop}
               onReset={() => {
                 setRr(2)
-                resetLevels(type)
+                resetLevels(type, result?.ltf_zones)
               }}
             />
           </div>

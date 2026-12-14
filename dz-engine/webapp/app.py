@@ -221,7 +221,8 @@ def api_scan():
                         continue
                     matched_hz = lz
                     best_ov = 1.0
-                    htf_formed_str = pd.Timestamp(ltf_df["timestamp"].iloc[lz.leg_end_index]).strftime("%Y-%m-%d %H:%M")
+                    htf_formed_str = None
+                    htf_base_start_str = None
                 else:
                     l_lo, l_hi = min(lz.proximal_line, lz.distal_line), max(lz.proximal_line, lz.distal_line)
                     matched_hz, best_ov = None, 0.0
@@ -235,6 +236,7 @@ def api_scan():
                     if matched_hz is None:
                         continue
                     htf_formed_str = pd.Timestamp(htf_ts_arr[matched_hz.leg_end_index]).strftime("%Y-%m-%d %H:%M")
+                    htf_base_start_str = pd.Timestamp(htf_ts_arr[matched_hz.base_start_index]).strftime("%Y-%m-%d %H:%M")
 
                 rr_use = float(fspec["rr"])
                 if np.isfinite(vr4_val) and vr4_val >= 1.05 and sign * mkt_tsmom > 0.25:
@@ -249,6 +251,8 @@ def api_scan():
 
                 target = lz.proximal_line + rr_use * risk if is_dem else lz.proximal_line - rr_use * risk
                 ltf_formed_str = pd.Timestamp(ltf_df["timestamp"].iloc[lz.leg_end_index]).strftime("%Y-%m-%d %H:%M")
+                ltf_base_start_str = pd.Timestamp(ltf_df["timestamp"].iloc[lz.base_start_index]).strftime("%Y-%m-%d %H:%M")
+                has_htf = c_name != "RMZ"
                 rec = {
                     "combo": c_name, "ticker": t, "sector": sec_folder, "type": lz.type,
                     "is_demand": 1 if is_dem else 0, "state": state_lbl,
@@ -283,8 +287,11 @@ def api_scan():
                     "vrp_z": round(mac["vrp_z"], 3), "macro_stress_score": round(mac["macro_stress_score"], 3),
                     "rs_net": 0.0, "position_cost": 50000.0,
                     "formed_at": ltf_formed_str, "ltf_formed_at": ltf_formed_str, "htf_formed_at": htf_formed_str,
+                    "ltf_base_start": ltf_base_start_str, "htf_base_start": htf_base_start_str,
+                    "has_htf": has_htf,
                     "ltf_proximal": round(float(lz.proximal_line), 2), "ltf_distal": round(float(lz.distal_line), 2),
-                    "htf_proximal": round(float(matched_hz.proximal_line), 2), "htf_distal": round(float(matched_hz.distal_line), 2),
+                    "htf_proximal": round(float(matched_hz.proximal_line), 2) if has_htf else None,
+                    "htf_distal": round(float(matched_hz.distal_line), 2) if has_htf else None,
                     "as_of": last_ts.strftime("%Y-%m-%d %H:%M"),
                 }
                 if c_name == "RMZ":
@@ -315,14 +322,23 @@ def api_scan():
             "overlap_frac", "trend_state", "p_hat", "p_va", "va_uncert", "va_p0", "va_p1",
             "exp_net_r", "kelly_frac", "legout_rvol", "vol_conviction", "dir_res_mom_126",
             "dir_52w_anchor", "bns_jump_ratio_20", "vrp_z", "macro_stress_score",
-            "formed_at", "ltf_formed_at", "htf_formed_at", "ltf_proximal", "ltf_distal",
-            "htf_proximal", "htf_distal", "as_of",
+            "formed_at", "ltf_formed_at", "htf_formed_at", "ltf_base_start", "htf_base_start",
+            "has_htf", "ltf_proximal", "ltf_distal", "htf_proximal", "htf_distal", "as_of",
         ]
         out_rows = []
         for idx_s, (_, r) in enumerate(scored[keep_cols].iterrows()):
             d = {}
             for k, v in r.items():
-                d[k] = round(float(v), 3) if isinstance(v, (np.floating, float)) and np.isfinite(v) else (int(v) if isinstance(v, (np.integer, int)) else v)
+                if v is None or (isinstance(v, (float, np.floating)) and not np.isfinite(v)):
+                    d[k] = None
+                elif isinstance(v, (bool, np.bool_)):
+                    d[k] = bool(v)
+                elif isinstance(v, (np.floating, float)):
+                    d[k] = round(float(v), 3)
+                elif isinstance(v, (np.integer, int)):
+                    d[k] = int(v)
+                else:
+                    d[k] = v
             d["insight"] = insights[idx_s]
             out_rows.append(d)
     else:

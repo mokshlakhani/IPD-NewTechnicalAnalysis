@@ -27,8 +27,8 @@ export default function EquityChart({ rows }: { rows: IterSummaryRow[] }) {
         fontSize: 11,
       },
       grid: { vertLines: { color: 'rgba(148,163,184,0.07)' }, horzLines: { color: 'rgba(148,163,184,0.07)' } },
-      rightPriceScale: { borderColor: 'rgba(148,163,184,0.18)', scaleMargins: { top: 0.08, bottom: 0.08 } },
-      timeScale: { borderColor: 'rgba(148,163,184,0.18)' },
+      rightPriceScale: { borderColor: 'rgba(148,163,184,0.18)', scaleMargins: { top: 0.14, bottom: 0.14 } },
+      timeScale: { borderColor: 'rgba(148,163,184,0.18)', rightOffset: 4 },
     })
 
     for (const sp of SERIES_SPEC) {
@@ -41,7 +41,8 @@ export default function EquityChart({ rows }: { rows: IterSummaryRow[] }) {
         lineWidth: sp.width as 1 | 2 | 3 | 4,
         lineStyle: sp.id === 'iter0' ? LineStyle.Dashed : LineStyle.Solid,
         priceLineVisible: false,
-        title: sp.label.split(' ')[0] + ' ' + sp.label.split(' ')[1],
+        lastValueVisible: sp.id === 'iter10',
+        title: sp.id === 'iter10' ? 'Iter 10' : '',
       })
       line.setData(r.dates.map((t, idx) => ({ time: t, value: vals[idx] })))
     }
